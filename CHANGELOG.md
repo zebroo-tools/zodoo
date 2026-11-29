@@ -1,5 +1,11 @@
 # Changelog
 
+## 12.17.3
+
+- **Docs**: Doku: Das erste `odoo setup upgrade` von einer Version vor 12.13.1 schreibt den PATH-Block in ~/.bashrc noch nicht. Danach einmal `odoo setup ensure-path` ausführen. Ab 12.13.1 schreibt upgrade den Block selbst. Keine Änderung am Verhalten.
+- **Fix**: odoo robot run --all: Zwei Robot-Suiten mit gleichem Dateinamen (z. B. tests/suites/x/test_mapper.robot und modul/tests/test_mapper.robot) bekommen eigene Ausgabeordner. Bisher schrieben beide in denselben Ordner, die zweite überschrieb die Ergebnisse der ersten und der Lauf brach beim Verschieben von report.html für alle folgenden Suiten ab. Prüfen: siehe Changelog-Fragment.
+
+
 ## 12.17.2
 
 - **Fix**: Background registry uploads: the worker now runs for the right project (-p/-xs/-xd), and failed uploads are retried a few times (ZODOO_JOBQUEUE_* settings).
