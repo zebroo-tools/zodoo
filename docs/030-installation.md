@@ -57,8 +57,14 @@ On Linux the installer also writes a small block to the **top** of
 It puts the pipx bin dir (usually `~/.local/bin`) on `PATH` before the
 "not running interactively" guard of the default `~/.bashrc`, so remote
 commands like `ssh host 'odoo --version'` find `odoo` without an
-`export PATH=...`. `odoo setup reinstall` and `odoo setup upgrade` keep the block
-in place; running them again changes nothing. Do not edit the block by hand.
+`export PATH=...`. `odoo setup reinstall` keeps the block in place; running it
+again changes nothing. Since zodoo 12.13.1, `odoo setup upgrade` writes the
+block too. Do not edit the block by hand.
+
+An upgrade that starts on a version before 12.13.1 does not write the block:
+`odoo setup upgrade` runs the code of the installed version, and that code does
+not know the block yet. Run `odoo setup ensure-path` once after that upgrade.
+The next upgrade to a newer release also writes it.
 
 ## Optional: Passwordless sudo for dev machines
 

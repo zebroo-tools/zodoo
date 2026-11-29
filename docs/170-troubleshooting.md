@@ -64,8 +64,10 @@ Fix on the host (idempotent):
 ```
 
 This writes the `# >>> zodoo PATH >>>` block to the top of `~/.bashrc`.
-Newer zodoo versions do this on install, `odoo setup reinstall` and
-`odoo setup upgrade`. Check from your machine:
+Since 12.13.1, zodoo does this on install, `odoo setup reinstall` and
+`odoo setup upgrade`. The first upgrade from a version before 12.13.1 is the
+exception: it still runs the old code and does not write the block. Run the
+command above once after that upgrade. Check from your machine:
 
 ```bash
 ssh host 'odoo --version'
