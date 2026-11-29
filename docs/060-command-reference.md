@@ -208,7 +208,10 @@ Upgrade zodoo to the latest version (pulls `~/.odoo/images` and reinstalls `zodo
 
 Linux only. Writes the zodoo PATH block to the top of `~/.bashrc`, so
 non-interactive shells (`ssh host 'odoo ...'`) find `odoo`. Idempotent.
-`install.sh`, `odoo setup reinstall` and `odoo setup upgrade` call it for you.
+`install.sh` and `odoo setup reinstall` call it for you, and so does
+`odoo setup upgrade` from 12.13.1 on. An upgrade that starts on a version
+before 12.13.1 runs the old code and skips the block; run this command once
+after that upgrade.
 
 ---
 

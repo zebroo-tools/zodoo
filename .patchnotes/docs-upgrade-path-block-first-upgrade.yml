@@ -1,0 +1,3 @@
+type: docs
+description: "Doku: Das erste `odoo setup upgrade` von einer Version vor 12.13.1 schreibt den PATH-Block in ~/.bashrc noch nicht. Danach einmal `odoo setup ensure-path` ausführen. Ab 12.13.1 schreibt upgrade den Block selbst. Keine Änderung am Verhalten."
+breaking: false
