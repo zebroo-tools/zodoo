@@ -82,7 +82,10 @@ def existing_datasets(monkeypatch):
     monkeypatch.setattr(
         mod,
         "_snapshot_datasets",
-        lambda config: [(PG, Path("/pg")), (FS, Path("/srv/files/filestore/db1"))],
+        lambda config: [
+            (PG, Path("/pg")),
+            (FS, Path("/srv/files/filestore/db1")),
+        ],
     )
     monkeypatch.setattr(mod, "_get_zfs_path", lambda config: PG)
     monkeypatch.setattr(mod, "__is_zfs_fs", lambda path: "@" not in str(path))
@@ -117,7 +120,9 @@ def test_first_save_turns_missing_datasets_into_datasets(
     monkeypatch.setattr(mod, "_filestore_services", lambda config: ["odoo"])
     converted = []
     monkeypatch.setattr(
-        mod, "_turn_into_dataset", lambda path, dataset: converted.append(dataset)
+        mod,
+        "_turn_into_dataset",
+        lambda path, dataset: converted.append(dataset),
     )
 
     mod.make_snapshot(None, _config(), "s1")
@@ -147,8 +152,12 @@ def test_zfs_snapshot_groups_by_pool(calls):
 def restorable(calls, monkeypatch):
     monkeypatch.setattr(mod, "_get_zfs_path", lambda config: PG)
     monkeypatch.setattr(mod, "_get_path", lambda config: Path("/pg"))
-    monkeypatch.setattr(mod, "_find_snapshot", lambda dataset, name: f"{dataset}@{name}")
-    monkeypatch.setattr(mod, "_postgres_services", lambda config: ["postgres", "pgbackrest"])
+    monkeypatch.setattr(
+        mod, "_find_snapshot", lambda dataset, name: f"{dataset}@{name}"
+    )
+    monkeypatch.setattr(
+        mod, "_postgres_services", lambda config: ["postgres", "pgbackrest"]
+    )
     monkeypatch.setattr(mod, "_filestore_services", lambda config: ["odoo"])
     monkeypatch.setattr(mod, "_filestore_skip_reason", lambda config: None)
     monkeypatch.setattr(mod, "_filestore_zfs_path", lambda config: FS)
@@ -157,13 +166,19 @@ def restorable(calls, monkeypatch):
     monkeypatch.setattr(
         mod,
         "_rollback_dataset",
-        lambda dataset, mountpoint, snapshot: calls.append(("rollback", [dataset, snapshot])),
+        lambda dataset, mountpoint, snapshot: calls.append(
+            ("rollback", [dataset, snapshot])
+        ),
     )
     monkeypatch.setattr(
-        mod, "_prepare_timeline_switch", lambda config: calls.append(("prepare", []))
+        mod,
+        "_prepare_timeline_switch",
+        lambda config: calls.append(("prepare", [])),
     )
     monkeypatch.setattr(
-        mod, "_finish_timeline_switch", lambda config: calls.append(("finish", []))
+        mod,
+        "_finish_timeline_switch",
+        lambda config: calls.append(("finish", [])),
     )
     return calls
 
@@ -188,18 +203,28 @@ def test_restore_without_pgbackrest_has_no_timeline_step(restorable):
 
     kinds = [c[0] for c in restorable]
     assert "prepare" not in kinds and "finish" not in kinds
-    assert restorable[-1] == ("dc", ["up", "-d", "postgres", "pgbackrest", "odoo"])
+    assert restorable[-1] == (
+        "dc",
+        ["up", "-d", "postgres", "pgbackrest", "odoo"],
+    )
 
 
-def test_restore_skipped_filestore_swaps_postgres_only(restorable, monkeypatch):
-    monkeypatch.setattr(mod, "_filestore_skip_reason", lambda config: "symlink")
+def test_restore_skipped_filestore_swaps_postgres_only(
+    restorable, monkeypatch
+):
+    monkeypatch.setattr(
+        mod, "_filestore_skip_reason", lambda config: "symlink"
+    )
 
     mod.restore(None, _config(), "s1")
 
     assert [c for c in restorable if c[0] == "rollback"] == [
         ("rollback", [PG, f"{PG}@s1"])
     ]
-    assert restorable[0] == ("dc", ["stop", "-t", "0", "postgres", "pgbackrest"])
+    assert restorable[0] == (
+        "dc",
+        ["stop", "-t", "0", "postgres", "pgbackrest"],
+    )
 
 
 def test_rollback_dataset_keeps_old_dataset_and_clones(calls, monkeypatch):
@@ -210,7 +235,14 @@ def test_rollback_dataset_keeps_old_dataset_and_clones(calls, monkeypatch):
     commands = [c[1] for c in calls if c[0] == "sh"]
     assert ["zfs", "rename", PG, f"{PG}.0"] in commands
     assert ["zfs", "set", "canmount=noauto", f"{PG}.0"] in commands
-    assert commands[-1] == ["zfs", "clone", "-o", "mountpoint=/pg", f"{PG}.0@s1", PG]
+    assert commands[-1] == [
+        "zfs",
+        "clone",
+        "-o",
+        "mountpoint=/pg",
+        f"{PG}.0@s1",
+        PG,
+    ]
     assert commands.index(["zfs", "rename", PG, f"{PG}.0"]) < len(commands) - 1
 
 
@@ -252,7 +284,9 @@ def test_filestore_on_zfs_is_included(files_dir):
     (files_dir / "db1").mkdir()
 
     assert mod._filestore_skip_reason(_config()) is None
-    assert mod._filestore_zfs_path(_config()) == "tank/files/proj_filestore_db1"
+    assert (
+        mod._filestore_zfs_path(_config()) == "tank/files/proj_filestore_db1"
+    )
 
 
 def test_filestore_symlink_to_common_is_skipped(files_dir):

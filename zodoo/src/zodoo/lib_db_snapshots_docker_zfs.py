@@ -326,8 +326,14 @@ def _zfs_dataset_of(path):
     """The ZFS dataset that holds ``path``, or None if it is not on ZFS."""
     try:
         out = subprocess.check_output(
-            ["findmnt", "--noheadings", "--target", str(path), "--output",
-             "SOURCE,FSTYPE"],
+            [
+                "findmnt",
+                "--noheadings",
+                "--target",
+                str(path),
+                "--output",
+                "SOURCE,FSTYPE",
+            ],
             encoding="utf8",
         ).split()
     except (subprocess.CalledProcessError, FileNotFoundError):
@@ -388,7 +394,9 @@ def _snapshot_datasets(config):
     datasets = [(_get_zfs_path(config), _get_path(config))]
     reason = _filestore_skip_reason(config)
     if reason:
-        click.secho(f"Filestore not included in the snapshot: {reason}", fg="yellow")
+        click.secho(
+            f"Filestore not included in the snapshot: {reason}", fg="yellow"
+        )
     else:
         datasets.append((_filestore_zfs_path(config), _filestore_path(config)))
     return datasets
@@ -453,8 +461,20 @@ def _psql(config, *statements, capture=False):
     superuser (local socket). Every statement gets its own -c, so commands
     that refuse to run in a transaction block (ALTER SYSTEM) work.
     """
-    cmd = ["exec", "-T", "--user", "postgres", "postgres", "psql", "-X",
-           "-v", "ON_ERROR_STOP=1", "-d", "postgres", "-tA"]
+    cmd = [
+        "exec",
+        "-T",
+        "--user",
+        "postgres",
+        "postgres",
+        "psql",
+        "-X",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-d",
+        "postgres",
+        "-tA",
+    ]
     for statement in statements:
         cmd += ["-c", statement]
     if capture:
@@ -713,7 +733,9 @@ def _prepare_timeline_switch(config):
     current = run_root_cmd(["cat", auto_conf], capture=True).decode("utf8")
     content = recovery_settings(current, _stanza(config))
     subprocess.check_call(
-        root_cmd("sh", "-c", 'printf "%s" "$1" > "$2"', "sh", content, auto_conf)
+        root_cmd(
+            "sh", "-c", 'printf "%s" "$1" > "$2"', "sh", content, auto_conf
+        )
     )
     signal = pgdata / "recovery.signal"
     subprocess.check_call(root_cmd("touch", signal))
@@ -770,7 +792,9 @@ def restore(ctx, config, name):
     services = _postgres_services(config)
     if not _filestore_skip_reason(config):
         fs_dataset = _filestore_zfs_path(config)
-        fs_snapshot = __is_zfs_fs(fs_dataset) and _find_snapshot(fs_dataset, name)
+        fs_snapshot = __is_zfs_fs(fs_dataset) and _find_snapshot(
+            fs_dataset, name
+        )
         if fs_snapshot:
             swaps.append((fs_dataset, _filestore_path(config), fs_snapshot))
             services += _filestore_services(config)
@@ -819,7 +843,9 @@ def remove(config, snapshot):
         snapshot = snapshots[0]
     if snapshot["fullpath"] in map(itemgetter("fullpath"), snapshots):
         _try_umount(config)
-        subprocess.check_call(root_cmd(zfs, "destroy", "-R", snapshot["fullpath"]))
+        subprocess.check_call(
+            root_cmd(zfs, "destroy", "-R", snapshot["fullpath"])
+        )
         remount(config)
 
 
@@ -828,7 +854,9 @@ def remove_volume(config):
     umount = search_env_path("umount")
     for path in _get_possible_snapshot_paths(config):
         try:
-            subprocess.check_call(root_cmd(zfs, "set", "canmount=noauto", path))
+            subprocess.check_call(
+                root_cmd(zfs, "set", "canmount=noauto", path)
+            )
         except subprocess.CalledProcessError:
             click.secho(
                 "Failed to execute canmount=noauto, but perhaps not a problem. Trying to continue.",
@@ -868,7 +896,9 @@ def translate_poolPath_to_fullPath(zfs_path):
         mountpoint = None
         try:
             mountpoint = subprocess.check_output(
-                root_cmd(zfs, "get", "mountpoint", "-H", "-o", "value", zfs_path),
+                root_cmd(
+                    zfs, "get", "mountpoint", "-H", "-o", "value", zfs_path
+                ),
                 encoding="utf8",
             ).strip()
         except subprocess.CalledProcessError:
