@@ -1,0 +1,3 @@
+type: fix
+description: "SQL-Fehler bei abgerissener DB-Verbindung werden nicht mehr von „connection already closed“ verdeckt"
+breaking: false
