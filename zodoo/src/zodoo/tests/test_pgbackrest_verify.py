@@ -2479,3 +2479,125 @@ def test_archive_ids_are_kept_apart_and_other_files_ignored():
 def test_an_invalid_wal_segment_size_is_named(wert):
     with pytest.raises(lp.VerifyFailed, match="wal_segment_size"):
         lp._wal_segment_size({"wal_segment_size": wert}, "kunde-a")
+
+
+def _docker_with_hanging_verify(monkeypatch, stop_rc=0, kill_rc=0):
+    """Fake docker whose `verify` runs into the time limit.
+
+    Records every call. `stop`/`kill` answer with the given return codes.
+    """
+    _fake_bench_environment(monkeypatch, "")
+    aufrufe = []
+
+    def docker(*args, **kw):
+        aufrufe.append(args)
+        if args[0] == "stop":
+            return mock.Mock(stdout="", stderr="stop hing", returncode=stop_rc)
+        if args[0] == "kill":
+            return mock.Mock(stdout="", stderr="kill hing", returncode=kill_rc)
+        if "info" in args:
+            return mock.Mock(stdout=_info_with_labels(*SETS), stderr="")
+        if "repo-ls" in args:
+            return mock.Mock(stdout=CHAIN, stderr="")
+        if "verify" in args:
+            raise lp.subprocess.TimeoutExpired(["docker"], kw.get("timeout"))
+        return mock.Mock(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(lp, "_docker", docker)
+    return aufrufe
+
+
+def _run_names(aufrufe):
+    return [a[a.index("--name") + 1] for a in aufrufe if a[0] == "run"]
+
+
+def test_a_timeout_stops_the_verify_container(monkeypatch):
+    """The time limit must end the container, not only the docker client.
+
+    Without the stop the container ran on for hours after the limit and kept
+    the bench's memory busy.
+    """
+    aufrufe = _docker_with_hanging_verify(monkeypatch)
+    e = lp.run_repo_verify_bench(
+        dict(BENCH_S3, repo_verify_timeout=60), "kunde-a"
+    )
+    namen = _run_names(aufrufe)
+    assert len(namen) == 1 and namen[0].startswith("repo-verify-kunde-a-")
+    assert ("stop", "-t", str(lp.CONTAINER_STOP_GRACE), namen[0]) in aufrufe
+    assert not any(a[0] == "kill" for a in aufrufe)
+    assert e["result"] == "failed"
+    assert "Zeitlimit 60s erreicht" in e["error"]
+    assert "Pruefcontainer gestoppt" in e["error"]
+    assert "cleanup_error" not in e
+
+
+def test_a_failed_stop_falls_back_to_kill(monkeypatch):
+    aufrufe = _docker_with_hanging_verify(monkeypatch, stop_rc=1)
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    (name,) = _run_names(aufrufe)
+    assert ("kill", name) in aufrufe
+    assert e["result"] == "failed"
+    assert "cleanup_error" not in e
+
+
+def test_a_container_that_survives_is_reported(monkeypatch):
+    """If neither stop nor kill works, the result must say so."""
+    aufrufe = _docker_with_hanging_verify(monkeypatch, stop_rc=1, kill_rc=1)
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    (name,) = _run_names(aufrufe)
+    assert e["result"] == "failed"
+    assert "NICHT sicher gestoppt" in e["error"]
+    assert f"Container {name} nicht gestoppt" in e["cleanup_error"]
+
+
+def test_an_already_stopped_container_is_no_finding(monkeypatch):
+    """`No such container` means --rm was faster - nothing is left over."""
+    _docker_with_hanging_verify(monkeypatch)
+    antworten = iter(
+        [
+            mock.Mock(
+                stdout="", stderr="Error: No such container: x", returncode=1
+            ),
+        ]
+    )
+    original = lp._docker
+
+    def docker(*args, **kw):
+        if args[0] == "stop":
+            return next(antworten)
+        return original(*args, **kw)
+
+    monkeypatch.setattr(lp, "_docker", docker)
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert "cleanup_error" not in e
+    assert "Pruefcontainer gestoppt" in e["error"]
+
+
+def test_the_incremental_mode_stops_the_set_container(monkeypatch, tmp_path):
+    aufrufe = _docker_with_hanging_verify(monkeypatch)
+    bench = dict(
+        BENCH_S3,
+        store="zweitbestand",
+        repo_verify_mode="incremental",
+        repo_verify_state=str(tmp_path / "state.json"),
+    )
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    namen = _run_names(aufrufe)
+    gestoppt = [a[-1] for a in aufrufe if a[0] == "stop"]
+    verify_namen = [
+        n
+        for n, a in zip(namen, [a for a in aufrufe if a[0] == "run"])
+        if "verify" in a
+    ]
+    assert gestoppt == verify_namen[:1]
+    assert len(set(namen)) == len(namen), "every call needs its own name"
+    assert e["result"] == "failed"
+    assert e["sets_open"] == SETS
+
+
+def test_each_run_gets_its_own_container_names(monkeypatch):
+    aufrufe = _docker_with_hanging_verify(monkeypatch)
+    lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    erster, zweiter = _run_names(aufrufe)
+    assert erster != zweiter
