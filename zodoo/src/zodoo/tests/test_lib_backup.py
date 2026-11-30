@@ -120,6 +120,51 @@ def test_show_dumps_limit_zero_means_all(tmp_path, monkeypatch):
         assert f"f{i}.dump" in res.output
 
 
+def test_show_dumps_json_lists_files_with_raw_values(tmp_path):
+    import json
+    import os
+
+    old = tmp_path / "proj 20261101 0400.zip"
+    old.write_bytes(b"x" * 10)
+    os.utime(old, (1_700_000_000, 1_700_000_000))
+    new = tmp_path / "proj 20261130 0400.zip"
+    new.write_bytes(b"y" * 2048)
+    (tmp_path / "filestore").mkdir()  # folders are not offered for download
+
+    cfg = FakeConfig(dumps_path=str(tmp_path))
+    res = CliRunner().invoke(
+        mod.show_dumps, ["--json", "-n", "0"], obj=cfg, catch_exceptions=False
+    )
+    assert res.exit_code == 0
+    rows = json.loads(res.output)
+    assert [r["name"] for r in rows] == [new.name, old.name]
+    assert rows[0]["size"] == 2048
+    assert rows[1]["size"] == 10
+    assert rows[1]["path"] == str(old.absolute())
+    assert rows[1]["mtime"].startswith("2023-11-14T22:13:20")
+    assert rows[1]["age_seconds"] > rows[0]["age_seconds"] >= 0
+
+
+def test_show_dumps_json_respects_limit_and_empty(tmp_path):
+    import json
+
+    cfg = FakeConfig(dumps_path=str(tmp_path))
+    res = CliRunner().invoke(
+        mod.show_dumps, ["--json"], obj=cfg, catch_exceptions=False
+    )
+    assert json.loads(res.output) == []
+    for i in range(3):
+        (tmp_path / f"d{i}.zip").write_text("x")
+    res = CliRunner().invoke(
+        mod.show_dumps, ["--json", "-n", "2"], obj=cfg, catch_exceptions=False
+    )
+    assert len(json.loads(res.output)) == 2
+
+
+def test_dump_files_info_missing_dir(tmp_path):
+    assert mod._dump_files_info(tmp_path / "nope") == []
+
+
 # ---------------------------------------------------------------------------
 # __get_default_backup_filename
 # ---------------------------------------------------------------------------
@@ -427,9 +472,7 @@ def test_backup_files_replaces_legacy_plain_file(tmp_path, monkeypatch):
     (filestore / "f").write_bytes(b"x")
 
     monkeypatch.setattr(mod, "_get_filestore_folder", lambda c: filestore)
-    monkeypatch.setattr(
-        subprocess, "check_call", lambda cmd, cwd=None: None
-    )
+    monkeypatch.setattr(subprocess, "check_call", lambda cmd, cwd=None: None)
     for attr in dir(mod):
         if attr.endswith("__apply_dump_permissions"):
             monkeypatch.setattr(mod, attr, lambda *a, **kw: None)
