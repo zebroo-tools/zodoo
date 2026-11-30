@@ -2215,21 +2215,326 @@ def _wal_gaps_after_backup(bereiche, starts):
     return luecken
 
 
-def _backup_starts_bench(umgebung, stanza):
-    out = _docker(
+def _pgbr_bench_run(umgebung, *args, timeout):
+    """Run one pgbackrest command of the bench against the area's repository."""
+    return _docker(
         "run",
         "--rm",
         *sum((["-v", m] for m in umgebung["mounts"]), []),
         *_pgbr_als_benutzer(
             umgebung["pgbackrest_image"], umgebung.get("run_user")
         ),
+        *args,
+        timeout=timeout,
+    )
+
+
+def _backup_info_bench(umgebung, stanza):
+    out = _pgbr_bench_run(
+        umgebung, "--stanza", stanza, "info", "--output=json", timeout=300
+    )
+    return json.loads(out.stdout)
+
+
+def _backup_starts_bench(umgebung, stanza):
+    return _oldest_backup_starts(_backup_info_bench(umgebung, stanza))
+
+
+# Modes of `repo-verify`. "full" reads the whole repository every time.
+# "incremental" reads only backup sets that never passed before, plus the WAL
+# each of them needs, and checks the rest of the WAL chain by listing only.
+# Meant for append-only stores (object lock) behind a slow link, where a full
+# read grows with every week and no longer fits into one night; bit rot of
+# objects that were already verified is then the job of the storage itself
+# (e.g. a ZFS scrub).
+REPO_VERIFY_MODES = ("full", "incremental")
+
+# PostgreSQL's default WAL segment size. Only needed to tell whether two WAL
+# segment names follow each other (incremental mode). Overridable per area
+# ("wal_segment_size" in bytes) for clusters initialised with another size.
+WAL_SEGMENT_SIZE = 16 * 1024 * 1024
+
+_WAL_FILE_RE = re.compile(
+    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})-"
+)
+
+
+def _repo_verify_mode(bench, stanza):
+    """The configured mode, checked before anything is read."""
+    modus = bench.get("repo_verify_mode", "full")
+    if modus not in REPO_VERIFY_MODES:
+        raise VerifyFailed(
+            f"repo_verify_mode fuer {stanza} ungueltig: {modus!r} "
+            f"(erwartet: {' oder '.join(REPO_VERIFY_MODES)})"
+        )
+    if modus == "incremental" and not bench.get("repo_verify_state"):
+        raise VerifyFailed(
+            f"repo_verify_mode incremental fuer {stanza} braucht "
+            "repo_verify_state (Datei, die sich die gepruefte Sicherungen "
+            "merkt)"
+        )
+    return modus
+
+
+def _wal_segment_size(bench, stanza):
+    wert = bench.get("wal_segment_size", WAL_SEGMENT_SIZE)
+    # A valid size is a power of two that divides the 4 GiB of one WAL log
+    # file evenly - anything else is a typo.
+    if (
+        isinstance(wert, bool)
+        or not isinstance(wert, int)
+        or wert <= 0
+        or wert & (wert - 1)
+        or wert > 0x100000000
+    ):
+        raise VerifyFailed(
+            f"wal_segment_size fuer {stanza} ungueltig: {wert!r} "
+            "(erwartet: Bytes, Zweierpotenz, z. B. 16777216)"
+        )
+    return wert
+
+
+def _next_wal_segment(segment, segment_size):
+    """The segment name that follows `segment` on the same timeline."""
+    timeline = segment[:8]
+    log = int(segment[8:16], 16)
+    seg = int(segment[16:24], 16) + 1
+    if seg == 0x100000000 // segment_size:
+        log, seg = log + 1, 0
+    return f"{timeline}{log:08X}{seg:08X}"
+
+
+def _wal_ranges_from_listing(listing, segment_size):
+    """WAL ranges per archiveId from `repo-ls --recurse --output=json`.
+
+    Same rules as `pgbackrest verify`: a range ends where the next segment is
+    missing or the timeline changes, and a segment stored twice (with
+    different checksums) is a defect and does not count as present.
+    Returns (ranges, messages) with ranges in the format of
+    _read_verify_output.
+    """
+    je_kennung = {}
+    for name in listing or {}:
+        treffer = _WAL_FILE_RE.match(name)
+        if treffer:
+            je_kennung.setdefault(treffer["archive"], []).append(
+                treffer["segment"]
+            )
+
+    bereiche = []
+    meldungen = []
+    for kennung in sorted(je_kennung, key=lambda k: int(k.rsplit("-", 1)[1])):
+        segmente = sorted(je_kennung[kennung])
+        doppelt = {s for s in segmente if segmente.count(s) > 1}
+        for s in sorted(doppelt):
+            meldungen.append(f"doppeltes WAL-Segment {s} in {kennung}")
+        bereich = None
+        for s in sorted(set(segmente) - doppelt):
+            if (
+                bereich
+                and _next_wal_segment(bereich["bis"], segment_size) == s
+            ):
+                bereich["bis"] = s
+                continue
+            bereich = {"archive": kennung, "von": s, "bis": s}
+            bereiche.append(bereich)
+    return bereiche, meldungen
+
+
+def _backup_labels(info):
+    """All backup set labels of the stanza, oldest first."""
+    daten = (info or [{}])[0]
+    return sorted(
+        b["label"] for b in daten.get("backup") or [] if b.get("label")
+    )
+
+
+def _load_verified(pfad, store, stanza):
+    """Labels that already passed, from the state file of incremental mode.
+
+    A missing file is a first run. An unreadable one is an error: silently
+    starting from scratch would hide that the state got lost.
+    """
+    if not os.path.exists(pfad):
+        return {}
+    try:
+        with open(pfad) as fh:
+            daten = json.load(fh)
+    except (OSError, ValueError) as ex:
+        raise VerifyFailed(
+            f"repo_verify_state {pfad} nicht lesbar: {ex}"
+        ) from ex
+    return dict(
+        ((daten.get(store) or {}).get(stanza) or {}).get("verified") or {}
+    )
+
+
+def _save_verified(pfad, store, stanza, verified):
+    """Write the state atomically, so an abort never leaves half a file."""
+    daten = {}
+    if os.path.exists(pfad):
+        with open(pfad) as fh:
+            daten = json.load(fh)
+    daten.setdefault(store, {}).setdefault(stanza, {})["verified"] = verified
+    os.makedirs(os.path.dirname(os.path.abspath(pfad)), exist_ok=True)
+    tmp = f"{pfad}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(daten, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, pfad)
+
+
+def _set_wal_gap_fields(ergebnis, bereiche, starts):
+    """wal_bereiche, wal_gaps and wal_gaps_after_backup for the result.
+
+    `starts` is a callable, so the info call only happens when there is a
+    gap to judge.
+    """
+    ergebnis["wal_bereiche"] = bereiche
+    ergebnis["wal_gaps"] = _wal_gaps(bereiche)
+    if not ergebnis["wal_gaps"]:
+        ergebnis["wal_gaps_after_backup"] = 0
+        return
+    try:
+        ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
+            bereiche, starts()
+        )
+    except Exception as ex:  # noqa: BLE001
+        # Not measured must not look like "no gap": then every gap counts.
+        ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
+        ergebnis["wal_gaps_note"] = (
+            f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
+            f"{type(ex).__name__}: {ex}"
+        )[:500]
+
+
+def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
+    out = _pgbr_bench_run(
+        umgebung,
         "--stanza",
         stanza,
-        "info",
-        "--output=json",
-        timeout=300,
+        "verify",
+        # detail, weil erst auf dieser Stufe die WAL-Bereiche im Log
+        # stehen - und damit die Luecken, um die es geht.
+        "--log-level-console=detail",
+        timeout=timeout,
     )
-    return _oldest_backup_starts(json.loads(out.stdout))
+    text = (out.stdout or "") + (out.stderr or "")
+    urteil, meldungen, bereiche = _read_verify_output(text, stanza)
+    _set_wal_gap_fields(
+        ergebnis, bereiche, lambda: _backup_starts_bench(umgebung, stanza)
+    )
+    if urteil is None:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "verify ist nicht durchgelaufen:\n" + text[-1500:]
+    elif urteil == "ok":
+        ergebnis["result"] = "passed"
+    else:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "; ".join(meldungen)[:2000]
+    ergebnis["meldungen"] = meldungen[:20]
+
+
+def _repo_verify_incremental(eigen, umgebung, stanza, timeout, ergebnis):
+    """Verify only the backup sets that never passed, then the WAL chain.
+
+    Each new set runs as `verify --set <label>`: that reads the set's own
+    files, the files it references in older sets and the WAL needed to make
+    it consistent. A set is remembered only after it passed, right away, so
+    progress survives a later timeout. The WAL between the sets is checked
+    for gaps by listing the archive, without reading it.
+    """
+    frist = time.monotonic() + timeout
+    pfad = eigen["repo_verify_state"]
+    store = ergebnis["store"]
+    segment_size = _wal_segment_size(eigen, stanza)
+
+    info = _backup_info_bench(umgebung, stanza)
+    labels = _backup_labels(info)
+    geprueft = _load_verified(pfad, store, stanza)
+    # Expired sets drop out, so the state does not grow without end.
+    geprueft = {k: v for k, v in geprueft.items() if k in labels}
+    neu = [label for label in labels if label not in geprueft]
+
+    meldungen = []
+    bestanden = []
+    beanstandet = []
+    offen = list(neu)
+    for label in neu:
+        rest = int(frist - time.monotonic())
+        if rest <= 0:
+            break
+        try:
+            out = _pgbr_bench_run(
+                umgebung,
+                "--stanza",
+                stanza,
+                "verify",
+                "--set",
+                label,
+                "--log-level-console=detail",
+                timeout=rest,
+            )
+        except subprocess.TimeoutExpired:
+            break
+        except VerifyFailed as ex:
+            # One unreadable set must not hide the state of the others.
+            offen.remove(label)
+            beanstandet.append(label)
+            meldungen.append(f"{label}: {ex}"[:500])
+            continue
+        offen.remove(label)
+        text = (out.stdout or "") + (out.stderr or "")
+        urteil, gefunden, _ = _read_verify_output(text, stanza)
+        if urteil == "ok":
+            bestanden.append(label)
+            geprueft[label] = int(time.time())
+            _save_verified(pfad, store, stanza, geprueft)
+        elif urteil is None:
+            beanstandet.append(label)
+            meldungen.append(
+                f"{label}: verify ist nicht durchgelaufen: {text[-300:]}"
+            )
+        else:
+            beanstandet.append(label)
+            meldungen += [f"{label}: {m}" for m in gefunden]
+    # Also when nothing was new: a run that expired sets must not leave
+    # them in the state.
+    _save_verified(pfad, store, stanza, geprueft)
+
+    listing = json.loads(
+        _pgbr_bench_run(
+            umgebung,
+            "repo-ls",
+            f"archive/{stanza}",
+            "--recurse",
+            "--output=json",
+            timeout=1800,
+        ).stdout
+    )
+    bereiche, wal_meldungen = _wal_ranges_from_listing(listing, segment_size)
+    meldungen += wal_meldungen
+    _set_wal_gap_fields(
+        ergebnis, bereiche, lambda: _oldest_backup_starts(info)
+    )
+
+    ergebnis["mode"] = "incremental"
+    ergebnis["sets_total"] = len(labels)
+    ergebnis["sets_verified"] = bestanden
+    ergebnis["sets_failed"] = beanstandet
+    ergebnis["sets_open"] = offen
+    if offen:
+        meldungen.append(
+            f"Zeitlimit {timeout}s erreicht, {len(offen)} Sicherung(en) "
+            f"noch nicht geprueft (naechster Lauf macht weiter): "
+            + ", ".join(offen)
+        )
+    ergebnis["meldungen"] = meldungen[:20]
+    if meldungen:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "; ".join(meldungen)[:2000]
+    else:
+        ergebnis["result"] = "passed"
 
 
 def run_repo_verify_bench(bench, stanza):
@@ -2247,6 +2552,9 @@ def run_repo_verify_bench(bench, stanza):
     NEUESTE Sicherung hoch und spielt kein WAL nach. Hier geht es um den
     ganzen Bestand - Luecken im WAL, beschaedigte Bloecke in aelteren
     Sicherungen.
+
+    With repo_verify_mode "incremental" only sets that never passed are read
+    (see _repo_verify_incremental).
     """
     eigen = dict(bench)
     eigen.update((bench.get("stanzas") or {}).get(stanza) or {})
@@ -2264,52 +2572,14 @@ def run_repo_verify_bench(bench, stanza):
         timeout = _seconds_setting(
             eigen, "repo_verify_timeout", REPO_VERIFY_TIMEOUT, stanza
         )
+        modus = _repo_verify_mode(eigen, stanza)
         umgebung = _bench_environment(eigen, stanza, arbeitsordner)
-        out = _docker(
-            "run",
-            "--rm",
-            *sum((["-v", m] for m in umgebung["mounts"]), []),
-            *_pgbr_als_benutzer(
-                umgebung["pgbackrest_image"], umgebung.get("run_user")
-            ),
-            "--stanza",
-            stanza,
-            "verify",
-            # detail, weil erst auf dieser Stufe die WAL-Bereiche im Log
-            # stehen - und damit die Luecken, um die es geht.
-            "--log-level-console=detail",
-            timeout=timeout,
-        )
-        text = (out.stdout or "") + (out.stderr or "")
-        urteil, meldungen, bereiche = _read_verify_output(text, stanza)
-        ergebnis["wal_bereiche"] = bereiche
-        ergebnis["wal_gaps"] = _wal_gaps(bereiche)
-        if ergebnis["wal_gaps"]:
-            try:
-                ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
-                    bereiche, _backup_starts_bench(umgebung, stanza)
-                )
-            except Exception as ex:  # noqa: BLE001
-                # Nicht gemessen darf nicht wie "keine Luecke" aussehen:
-                # dann zaehlt jede Luecke.
-                ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
-                ergebnis["wal_gaps_note"] = (
-                    f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
-                    f"{type(ex).__name__}: {ex}"
-                )[:500]
-        else:
-            ergebnis["wal_gaps_after_backup"] = 0
-        if urteil is None:
-            ergebnis["result"] = "failed"
-            ergebnis["error"] = (
-                "verify ist nicht durchgelaufen:\n" + text[-1500:]
+        if modus == "incremental":
+            _repo_verify_incremental(
+                eigen, umgebung, stanza, timeout, ergebnis
             )
-        elif urteil == "ok":
-            ergebnis["result"] = "passed"
         else:
-            ergebnis["result"] = "failed"
-            ergebnis["error"] = "; ".join(meldungen)[:2000]
-        ergebnis["meldungen"] = meldungen[:20]
+            _repo_verify_full(umgebung, stanza, timeout, ergebnis)
     except VerifyFailed as ex:
         ergebnis["result"] = "failed"
         ergebnis["error"] = str(ex)[-2000:]
@@ -2496,6 +2766,12 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                 f"({ergebnis['seconds']}s).",
                 fg="green",
             )
+            if ergebnis.get("mode") == "incremental":
+                click.echo(
+                    f"  inkrementell: {len(ergebnis['sets_verified'])} neue "
+                    f"Sicherung(en) geprueft, {ergebnis['sets_total']} im "
+                    "Bestand; WAL dazwischen nur auf Luecken geprueft."
+                )
             if gaps:
                 relevant = ergebnis.get("wal_gaps_after_backup", gaps)
                 # Kein Fehlschlag - pgBackRest nennt das nicht Fehler, und vor
