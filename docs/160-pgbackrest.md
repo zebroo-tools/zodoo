@@ -482,6 +482,7 @@ odoo pgbackrest restore --target-time "2026-05-31 14:25:00"
 odoo pgbackrest restore --target-name pre_update_20260531120000
 odoo pgbackrest expire                # normally unnecessary
 odoo pgbackrest switch-wal            # force a segment, e.g. to test archiving
+odoo pgbackrest timeline show         # what changed per WAL segment (see Change timeline)
 
 odoo pgbackrest verify                # restore drill: bring a backup up and read it
 odoo pgbackrest repo-verify           # check the stored BYTES, without restoring
@@ -587,6 +588,66 @@ Two differences from the old barman path worth knowing before the first time:
   cost of a second full copy of the database on disk.
 
 After a restore the timeline changes, so take a fresh full backup.
+
+## Change timeline
+
+Point-in-time recovery needs a point in time, and "somewhere before somebody
+deleted the 25 partners" is not one. `odoo pgbackrest timeline` reads the
+archived WAL and records, per segment and per transaction, **which tables
+changed and how many rows** - so a target time can be picked from what
+actually happened.
+
+```bash
+odoo setting PGBR_TIMELINE=1 && odoo reload && odoo up -d   # enable the cron
+odoo pgbackrest timeline update      # what the cron runs (default every 5 min)
+odoo pgbackrest timeline show        # one line per segment
+odoo pgbackrest timeline show --since "2026-11-30 08:00" --until "2026-11-30 12:00"
+odoo pgbackrest timeline show --segment 000000010000000000000042   # per transaction
+odoo pgbackrest timeline show --system   # include pure cron/bus transactions
+odoo pgbackrest timeline show --json     # what the zCloud portal reads
+```
+
+| Setting                      | Default       | Meaning                                                 |
+| ---------------------------- | ------------- | ------------------------------------------------------- |
+| `PGBR_TIMELINE`              | `0`           | turns the cron job on                                   |
+| `PGBR_TIMELINE_CRON`         | `*/5 * * * *` | schedule of `timeline update`; empty = no cron          |
+| `PGBR_TIMELINE_MAX_SEGMENTS` | `32`          | segments read per run, so a backlog catches up in steps |
+
+How it works: `update` asks postgres for the last archived segment, fetches
+the new segments with `archive-get` into a temporary directory of the postgres
+container and runs `pg_waldump` over them. Only the record headers are
+evaluated - relation, operation, commit time. Table names come from a catalog
+export (`pg_class`), model names from `ir_model`, so `res_partner` shows as
+`Kontakt (res.partner)`; a table without a model shows its raw name. The
+result lies under `~/.odoo/run/<project>/pgbackrest-timeline/` (`state.json`,
+`models.json`, one JSON file per segment).
+
+Know the limits before you promise anything to a customer:
+
+- **Counts only.** No row contents, no field values, no "who". The WAL of
+  `wal_level=replica` does not say which Odoo user did something, and the
+  timeline does not try to guess.
+- **It starts when it is switched on.** The first run takes the next segment
+  after the last archived one; older WAL in the archive is not scanned
+  backwards. `state.json` carries `started_at` and `first_segment`.
+- **No extra WAL.** The timeline only reads. It needs no `archive_timeout`,
+  which means a quiet instance fills a 16 MB segment slowly - a segment can
+  span hours or days, and it appears in the timeline only once it is
+  archived. Inside a segment the transactions keep their own commit time,
+  so the zoom goes down to the single transaction anyway.
+- **TRUNCATE has no row count.** WAL records a new file, not the rows that
+  were in the old one. `VACUUM FULL`, `CLUSTER` and a rewriting `ALTER TABLE`
+  look the same and are reported as `TRUNCATE`.
+- **System activity is marked, not hidden.** Transactions that only touch
+  `ir_cron*`, `bus_bus`, `pg_*` or `orm_signaling_*` count as system
+  activity. `show` leaves them out unless `--system` is given; every changed
+  table is still in the segment file.
+- **A restore starts a new timeline.** The next run notes a gap
+  (`reason: new timeline`) and continues on the new timeline.
+
+On a measured Odoo 19 with demo data and crons but no users, three hours
+produced 1.4 MB of WAL and 245 transactions; 235 of them were cron
+bookkeeping only.
 
 ## Encryption
 
