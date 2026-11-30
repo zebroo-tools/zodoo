@@ -649,6 +649,43 @@ On a measured Odoo 19 with demo data and crons but no users, three hours
 produced 1.4 MB of WAL and 245 transactions; 235 of them were cron
 bookkeeping only.
 
+### Jumping to a point, and back
+
+`timeline jump` is a point-in-time restore with a way back. It sets a return
+point first, then restores the database to the target:
+
+```bash
+odoo pgbackrest timeline jump --target-time "2026-11-30 14:25:00+00"
+odoo pgbackrest timeline jump --target-time "2026-11-30 14:25:00+00" --target-timeline 2
+odoo pgbackrest timeline jump --return-point pre_jump_20261130143000   # undo the jump
+```
+
+1. `pg_create_restore_point('pre_jump_<UTC stamp>')` marks the current
+   state, `pg_switch_wal()` closes its segment, and `pgbackrest check` waits
+   until that segment is in the repository. The point, its timeline and the
+   jump target go into `return_points.json`. If any of this fails, nothing is
+   restored.
+2. The restore runs as `odoo pgbackrest restore --target-time` does
+   (the database is replaced; the filestore is not touched).
+
+Know this before you use it:
+
+- **Every change after the target leaves the database.** The return point
+  keeps them reachable, as long as the WAL is within the retention.
+- **The target is inclusive.** pgBackRest restores up to and including the
+  transactions committed at the target time, so the commit time of a
+  transaction from `show --segment` means "the state right after it".
+- **Give the zone.** The statistics are UTC; `+00` makes the target UTC
+  too. Without a zone the target is read in the container's time zone.
+- **After an earlier jump, name the timeline.** Postgres then writes on a new
+  timeline, and a point from before the jump is only reachable with
+  `--target-timeline` - the first eight hex digits of the segment name it was
+  picked in. A return point carries its timeline, so `--return-point` needs
+  no `--target-timeline`. Only return points this machine wrote are
+  accepted.
+- **The filestore stays as it is.** Attachments created after the target
+  remain as files without a database record.
+
 ## Encryption
 
 Two different questions, two different answers.

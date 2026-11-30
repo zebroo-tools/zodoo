@@ -803,6 +803,20 @@ def test_parse_target_time_never_silently_truncates_to_midnight():
         assert not got.startswith("2026-05-31 00:00:00"), f"{raw} -> {got}"
 
 
+def test_parse_target_time_keeps_fractional_seconds():
+    """A commit time from the change timeline must not be cut to the second.
+
+    The timeline offers "2026-05-31 14:25:24.485371" as the end of one
+    transaction. Cut to 14:25:24 the recovery stops before that transaction
+    and the change the user picked is missing.
+    """
+    from zodoo import lib_pgbackrest as p
+
+    got = p._parse_target_time("2026-05-31 14:25:24.485371+00")
+    assert got == "2026-05-31 14:25:24.485371+00:00", got
+    assert p._parse_target_time(got) == got
+
+
 def test_parse_target_time_bare_date_is_midnight():
     # Still allowed - somebody typing a bare date means midnight. The defect
     # was truncating a full timestamp TO it, not honouring an explicit date.

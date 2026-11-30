@@ -677,6 +677,71 @@ def run_update(config, max_segments, out=click.echo):
     return len(segments)
 
 
+RETURN_POINT_PREFIX = "pre_jump_"
+
+
+def current_timeline(config):
+    """Timeline the cluster writes on now (first 8 hex digits of its WAL file)."""
+    from .tools import _execute_sql
+
+    row = _execute_sql(
+        config.get_odoo_conn().clone(dbname="postgres"),
+        "SELECT pg_walfile_name(pg_current_wal_lsn())",
+        fetchone=True,
+    )
+    return int(row[0][:8], 16)
+
+
+def return_points(config):
+    return _read_json(timeline_dir(config) / "return_points.json", [])
+
+
+def set_return_point(config, jump_to):
+    """Mark the current state before a jump, so the jump can be undone.
+
+    A named restore point on the current timeline, its segment forced into
+    the archive. The timeline is kept with it: after the jump postgres writes
+    on a new timeline, and the point is only reachable when the old one is
+    named on the way back.
+    """
+    from .lib_pgbackrest import _pgbr
+    from .tools import _execute_sql
+
+    name = RETURN_POINT_PREFIX + time.strftime("%Y%m%d%H%M%S", time.gmtime())
+    tli = current_timeline(config)
+    _execute_sql(
+        config.get_odoo_conn(), f"SELECT pg_create_restore_point('{name}')"
+    )
+    _execute_sql(
+        config.get_odoo_conn().clone(dbname="postgres"), "SELECT pg_switch_wal()"
+    )
+    # Returns once the segment holding the point is in the repository.
+    _pgbr(config, ["check"], interactive=False)
+    point = {"name": name, "tli": tli, "at": int(time.time()), "jump_to": jump_to}
+    path = timeline_dir(config) / "return_points.json"
+    _write_json(path, _read_json(path, []) + [point])
+    return point
+
+
+def jump_arguments(points, target_time=None, return_point=None, target_timeline=None):
+    """Check the jump target. Returns (target_time, target_name, target_timeline).
+
+    A return point is only accepted by a name this machine wrote itself, and
+    always with its own timeline - a caller cannot steer the restore to an
+    arbitrary named point or branch that way.
+    """
+    if bool(target_time) == bool(return_point):
+        raise click.UsageError("Give either --target-time or --return-point.")
+    if return_point:
+        match = [p for p in points if p["name"] == return_point]
+        if not match:
+            raise click.UsageError(f"Unknown return point '{return_point}'.")
+        return None, return_point, match[-1]["tli"]
+    if target_timeline is not None and target_timeline < 1:
+        raise click.UsageError("--target-timeline must be positive.")
+    return target_time, None, target_timeline
+
+
 def load_segments(config, since=None, until=None):
     base = timeline_dir(config)
     out = []
@@ -786,6 +851,7 @@ def _register():
                         "first_segment": (state or {}).get("first_segment"),
                         "updated_at": (state or {}).get("updated_at"),
                         "gaps": (state or {}).get("gaps", []),
+                        "return_points": return_points(config),
                         "models": models,
                         "system_prefixes": list(SYSTEM_PREFIXES),
                         "segments": (
@@ -822,6 +888,60 @@ def _register():
                     )
             else:
                 click.echo(f"  {describe(s['tables'], models, show_system)}")
+
+    @timeline.command(
+        name="jump",
+        help=(
+            "Point-in-time jump: set a return point first, then restore to the "
+            "target. DESTRUCTIVE: every change after the target is gone from "
+            "the database; the return point brings it back."
+        ),
+    )
+    @click.option("--target-time", default=None, help='e.g. "2026-11-30 14:25:00+00"')
+    @click.option(
+        "--return-point", default=None, help="undo a jump: name from `show --json`"
+    )
+    @click.option(
+        "--target-timeline",
+        type=int,
+        default=None,
+        help="timeline of the target (first 8 hex digits of its segment)",
+    )
+    @pass_config
+    @click.pass_context
+    def timeline_jump(ctx, config, target_time, return_point, target_timeline):
+        from .lib_pgbackrest import _parse_target_time, _perform_restore
+
+        _ensure_pgbackrest(config)
+        target_time, target_name, target_timeline = jump_arguments(
+            return_points(config), target_time, return_point, target_timeline
+        )
+        if target_time:
+            target_time = _parse_target_time(target_time)
+        if not config.force:
+            click.confirm(
+                f"Jump the database back to {target_time or target_name}?",
+                abort=True,
+            )
+        try:
+            point = set_return_point(config, target_time or target_name)
+        except Exception as ex:  # noqa: BLE001
+            # No jump without a way back.
+            raise click.ClickException(
+                f"Could not set a return point ({ex}); nothing was restored."
+            ) from ex
+        click.echo(
+            f"pgBackRest return point set: {point['name']} timeline {point['tli']}"
+        )
+        config.force = True
+        _perform_restore(
+            ctx,
+            config,
+            None,
+            target_time,
+            target_name,
+            target_timeline=target_timeline,
+        )
 
 
 _register()

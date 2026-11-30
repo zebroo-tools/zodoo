@@ -591,6 +591,7 @@ def _perform_restore(
     target_name,
     keep_previous=False,
     no_delta=False,
+    target_timeline=None,
 ):
     target = target_time or target_name
     what = f"backup '{backup_label}'" if backup_label else "the latest backup"
@@ -698,6 +699,11 @@ def _perform_restore(
         args += ["--type", "time", "--target", target_time]
     elif target_name:
         args += ["--type", "name", "--target", target_name]
+    if target and target_timeline:
+        # Postgres follows the latest timeline by default. A point on an older
+        # branch - the state before an earlier point-in-time jump - is only
+        # reachable when the timeline is named.
+        args += ["--target-timeline", str(int(target_timeline))]
     if target:
         # Without this postgres would stop at the target and sit there in
         # perpetual read-only recovery (recovery_target_action defaults to
@@ -857,7 +863,11 @@ def _parse_target_time(raw):
     if dt > arrow.now():
         abort(f"Timestamp '{raw}' is in the future - nothing to recover to.")
     # pgbackrest hands the target to postgres' recovery_target_time, which
-    # wants an offset to be unambiguous across a DST boundary.
+    # wants an offset to be unambiguous across a DST boundary. Fractional
+    # seconds are kept: a commit time from the change timeline names one
+    # transaction, and cutting it to the full second recovers to before it.
+    if dt.microsecond:
+        return dt.format("YYYY-MM-DD HH:mm:ss.SSSSSSZZ")
     return dt.format("YYYY-MM-DD HH:mm:ssZZ")
 
 
