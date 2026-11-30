@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.19.1
+
+- **Fix**: pgbackrest repo-verify: bei Ablauf von repo_verify_timeout wird der Prüfcontainer gestoppt (docker stop, notfalls docker kill) statt nur der docker-Client; Container laufen mit festem Namen, ein nicht stoppbarer Container steht als cleanup_error im Ergebnis
+
+
 ## 12.19.0
 
 - **Feature**: pgbackrest repo-verify: inkrementeller Modus (repo_verify_mode: incremental) prueft nur noch Sicherungen, die noch nie bestanden haben, und die WAL-Kette per Auflistung
