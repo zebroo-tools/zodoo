@@ -19,8 +19,12 @@ MARKER = "timeline-e2e-secret-value"
 
 
 def _show(project, *args):
-    out = project.run("pgbackrest", "timeline", "show", "--json", *args, timeout=120)
-    return json.loads(out.stdout[out.stdout.index("{") : out.stdout.rindex("}") + 1])
+    out = project.run(
+        "pgbackrest", "timeline", "show", "--json", *args, timeout=120
+    )
+    return json.loads(
+        out.stdout[out.stdout.index("{") : out.stdout.rindex("}") + 1]
+    )
 
 
 def _run_dir(project):
@@ -42,7 +46,9 @@ def test_e2e_timeline_counts_the_changes_of_a_new_segment(pgbackrest_project):
 
     # Archiving must work before anything can be read from the archive.
     _retry(
-        lambda: project.run("pgbackrest", "check", check=False, timeout=180).returncode
+        lambda: project.run(
+            "pgbackrest", "check", check=False, timeout=180
+        ).returncode
         == 0,
         timeout=600,
         interval=15,
@@ -71,13 +77,17 @@ def test_e2e_timeline_counts_the_changes_of_a_new_segment(pgbackrest_project):
         tables = {}
         for s in segs:
             for name, v in s["tables"].items():
-                agg = tables.setdefault(name, {"insert": 0, "delete": 0, "update": 0, "ddl": []})
+                agg = tables.setdefault(
+                    name, {"insert": 0, "delete": 0, "update": 0, "ddl": []}
+                )
                 for k in ("insert", "delete", "update"):
                     agg[k] += v[k]
                 agg["ddl"] += v["ddl"]
         return tables if "public.timeline_e2e" in tables else None
 
-    tables = _retry(_counted, timeout=600, interval=20, what="segment in timeline")
+    tables = _retry(
+        _counted, timeout=600, interval=20, what="segment in timeline"
+    )
 
     t = tables["public.timeline_e2e"]
     assert (t["insert"], t["delete"]) == (30, 25), t
@@ -111,7 +121,9 @@ def _wait_read_write(project):
     )
     _retry(
         lambda: "f"
-        in _sql(project, "SELECT pg_is_in_recovery()", check=False).lower().split(),
+        in _sql(project, "SELECT pg_is_in_recovery()", check=False)
+        .lower()
+        .split(),
         timeout=300,
         interval=5,
         what="postgres to finish recovery and promote",
@@ -120,7 +132,9 @@ def _wait_read_write(project):
 
 def _rows(project):
     out = _sql(project, "SELECT count(*) FROM timeline_jump_e2e", check=False)
-    counts = [line.strip() for line in out.splitlines() if line.strip().isdigit()]
+    counts = [
+        line.strip() for line in out.splitlines() if line.strip().isdigit()
+    ]
     assert counts, f"no row count in: {out!r}"
     return int(counts[0])
 
@@ -145,7 +159,12 @@ def test_e2e_timeline_jump_and_return_point(pgbackrest_project):
         project.run("pgbackrest", "check", check=False, timeout=120)
         return (
             project.run(
-                "pgbackrest", "backup", "--type", "full", check=False, timeout=600
+                "pgbackrest",
+                "backup",
+                "--type",
+                "full",
+                check=False,
+                timeout=600,
             ).returncode
             == 0
         )
@@ -154,7 +173,10 @@ def test_e2e_timeline_jump_and_return_point(pgbackrest_project):
 
     _sql(project, "DROP TABLE IF EXISTS timeline_jump_e2e")
     _sql(project, "CREATE TABLE timeline_jump_e2e (id int)")
-    _sql(project, "INSERT INTO timeline_jump_e2e SELECT g FROM generate_series(1, 5) g")
+    _sql(
+        project,
+        "INSERT INTO timeline_jump_e2e SELECT g FROM generate_series(1, 5) g",
+    )
     target = _sql(
         project,
         "SELECT to_char(now() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS.US')",
@@ -166,7 +188,12 @@ def test_e2e_timeline_jump_and_return_point(pgbackrest_project):
     project.run("pgbackrest", "switch-wal", check=False, timeout=180)
 
     project.run_force(
-        "pgbackrest", "timeline", "jump", "--target-time", f"{target}+00", timeout=900
+        "pgbackrest",
+        "timeline",
+        "jump",
+        "--target-time",
+        f"{target}+00",
+        timeout=900,
     )
     _wait_read_write(project)
     assert _rows(project) == 5
@@ -178,7 +205,12 @@ def test_e2e_timeline_jump_and_return_point(pgbackrest_project):
 
     # Back to the state right before the jump: the rows are gone again.
     project.run_force(
-        "pgbackrest", "timeline", "jump", "--return-point", point["name"], timeout=900
+        "pgbackrest",
+        "timeline",
+        "jump",
+        "--return-point",
+        point["name"],
+        timeout=900,
     )
     _wait_read_write(project)
     assert _rows(project) == 0

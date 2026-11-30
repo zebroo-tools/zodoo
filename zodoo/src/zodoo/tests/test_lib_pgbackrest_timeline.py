@@ -420,12 +420,17 @@ def test_timeline_cron_cleared_without_pgbackrest(after_settings):
 # jump: return point first, then the restore                                   #
 # --------------------------------------------------------------------------- #
 
-POINTS = [{"name": "pre_jump_20261130120000", "tli": 3, "at": 1, "jump_to": "x"}]
+POINTS = [
+    {"name": "pre_jump_20261130120000", "tli": 3, "at": 1, "jump_to": "x"}
+]
 
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{}, {"target_time": "2026-11-30 10:00", "return_point": POINTS[0]["name"]}],
+    [
+        {},
+        {"target_time": "2026-11-30 10:00", "return_point": POINTS[0]["name"]},
+    ],
 )
 def test_jump_needs_exactly_one_target(kwargs):
     with pytest.raises(click.UsageError):
@@ -446,10 +451,14 @@ def test_jump_to_a_time_keeps_the_timeline_of_the_segment():
         POINTS, target_time="2026-11-30 10:00", target_timeline=2
     ) == ("2026-11-30 10:00", None, 2)
     with pytest.raises(click.UsageError):
-        tl.jump_arguments(POINTS, target_time="2026-11-30 10:00", target_timeline=0)
+        tl.jump_arguments(
+            POINTS, target_time="2026-11-30 10:00", target_timeline=0
+        )
 
 
-def test_return_point_is_archived_and_kept_with_its_timeline(tmp_path, monkeypatch):
+def test_return_point_is_archived_and_kept_with_its_timeline(
+    tmp_path, monkeypatch
+):
     import zodoo.lib_pgbackrest as pgbr
     import zodoo.tools as tools
 
@@ -463,8 +472,12 @@ def test_return_point_is_archived_and_kept_with_its_timeline(tmp_path, monkeypat
         def get_odoo_conn(self):
             return _Conn()
 
-    monkeypatch.setattr(tools, "_execute_sql", lambda _c, q, **_kw: sql.append(q))
-    monkeypatch.setattr(pgbr, "_pgbr", lambda _c, args, **_kw: checks.append(args))
+    monkeypatch.setattr(
+        tools, "_execute_sql", lambda _c, q, **_kw: sql.append(q)
+    )
+    monkeypatch.setattr(
+        pgbr, "_pgbr", lambda _c, args, **_kw: checks.append(args)
+    )
     monkeypatch.setattr(tl, "current_timeline", lambda _c: 2)
     config = _Cfg(tmp_path)
 
@@ -485,14 +498,20 @@ def test_restore_names_the_timeline_of_an_older_branch(monkeypatch):
     calls = []
     monkeypatch.setattr(pgbr.Commands, "invoke", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None)
-    monkeypatch.setattr(pgbr, "_pgbr_oneoff", lambda _c, args: calls.append(args))
+    monkeypatch.setattr(
+        pgbr, "_pgbr_oneoff", lambda _c, args: calls.append(args)
+    )
     monkeypatch.setattr(pgbr, "_wait_until_promoted", lambda _c: True)
 
     class _Cfg:
         force = True
 
-    pgbr._perform_restore(None, _Cfg(), None, None, "pre_jump_1", target_timeline=3)
-    pgbr._perform_restore(None, _Cfg(), None, "2026-11-30 10:00:00+00:00", None)
+    pgbr._perform_restore(
+        None, _Cfg(), None, None, "pre_jump_1", target_timeline=3
+    )
+    pgbr._perform_restore(
+        None, _Cfg(), None, "2026-11-30 10:00:00+00:00", None
+    )
 
     first = calls[0]
     assert first[first.index("--target-timeline") + 1] == "3"

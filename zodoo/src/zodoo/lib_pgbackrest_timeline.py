@@ -713,17 +713,25 @@ def set_return_point(config, jump_to):
         config.get_odoo_conn(), f"SELECT pg_create_restore_point('{name}')"
     )
     _execute_sql(
-        config.get_odoo_conn().clone(dbname="postgres"), "SELECT pg_switch_wal()"
+        config.get_odoo_conn().clone(dbname="postgres"),
+        "SELECT pg_switch_wal()",
     )
     # Returns once the segment holding the point is in the repository.
     _pgbr(config, ["check"], interactive=False)
-    point = {"name": name, "tli": tli, "at": int(time.time()), "jump_to": jump_to}
+    point = {
+        "name": name,
+        "tli": tli,
+        "at": int(time.time()),
+        "jump_to": jump_to,
+    }
     path = timeline_dir(config) / "return_points.json"
     _write_json(path, _read_json(path, []) + [point])
     return point
 
 
-def jump_arguments(points, target_time=None, return_point=None, target_timeline=None):
+def jump_arguments(
+    points, target_time=None, return_point=None, target_timeline=None
+):
     """Check the jump target. Returns (target_time, target_name, target_timeline).
 
     A return point is only accepted by a name this machine wrote itself, and
@@ -897,9 +905,13 @@ def _register():
             "the database; the return point brings it back."
         ),
     )
-    @click.option("--target-time", default=None, help='e.g. "2026-11-30 14:25:00+00"')
     @click.option(
-        "--return-point", default=None, help="undo a jump: name from `show --json`"
+        "--target-time", default=None, help='e.g. "2026-11-30 14:25:00+00"'
+    )
+    @click.option(
+        "--return-point",
+        default=None,
+        help="undo a jump: name from `show --json`",
     )
     @click.option(
         "--target-timeline",

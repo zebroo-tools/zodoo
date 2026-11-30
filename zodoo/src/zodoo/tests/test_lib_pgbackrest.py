@@ -341,7 +341,9 @@ def test_policy_job_bleibt_mit_token(after_settings):
         "CRONJOB_PGBACKREST_POLICY": "40 3 * * 1 odoo pgbackrest policy",
     }
     after_settings(settings, None)
-    assert settings["CRONJOB_PGBACKREST_POLICY"].endswith("odoo pgbackrest policy")
+    assert settings["CRONJOB_PGBACKREST_POLICY"].endswith(
+        "odoo pgbackrest policy"
+    )
 
 
 def test_server_vorgabe_schlaegt_den_eigenen_wunsch(after_compose, tmp_path):
@@ -357,8 +359,8 @@ def test_server_vorgabe_schlaegt_den_eigenen_wunsch(after_compose, tmp_path):
             HOST_RUN_DIR=str(tmp_path),
             PGBR_REPO_HOST="backup.example",
             PGBR_BACKUP_FROM="here",
-            PGBR_RETENTION_FULL="3",                 # Wunsch: kurz
-            PGBR_RETENTION_FULL_EFFECTIVE="30",      # Server: lang
+            PGBR_RETENTION_FULL="3",  # Wunsch: kurz
+            PGBR_RETENTION_FULL_EFFECTIVE="30",  # Server: lang
             PGBR_RETENTION_TYPE_EFFECTIVE="time",
         ),
         {"services": {"postgres": {"environment": {}}}},
@@ -603,9 +605,13 @@ def test_cipher_type_in_the_conf_passphrase_only_in_the_environment(
     spec.loader.exec_module(modul)
 
     for extra in ({}, {"PGBR_REPO_HOST": "backup.example"}):
-        yml = {"services": {"postgres": {"environment": {}},
-                            "pgbackrest": {"environment": {}},
-                            "grafana": {"environment": {}}}}
+        yml = {
+            "services": {
+                "postgres": {"environment": {}},
+                "pgbackrest": {"environment": {}},
+                "grafana": {"environment": {}},
+            }
+        }
         after_compose(
             None,
             _enabled_settings(
@@ -633,7 +639,9 @@ def test_cipher_type_in_the_conf_passphrase_only_in_the_environment(
                 yml["services"][dienst]["environment"][modul.CIPHER_ENV]
                 == "s3cret-passphrase"
             ), dienst
-        assert modul.CIPHER_ENV not in yml["services"]["grafana"]["environment"]
+        assert (
+            modul.CIPHER_ENV not in yml["services"]["grafana"]["environment"]
+        )
 
 
 def test_no_cipher_without_a_passphrase(after_compose, tmp_path):
@@ -1026,7 +1034,10 @@ def enroll(monkeypatch):
 
     written = {}
     monkeypatch.setattr(
-        mod, "update_setting", lambda c, k, v: written.__setitem__(k, v), raising=False
+        mod,
+        "update_setting",
+        lambda c, k, v: written.__setitem__(k, v),
+        raising=False,
     )
     import zodoo.tools as _tools
 
@@ -1095,7 +1106,9 @@ def test_register_writes_the_private_key_unreadable_to_others(
     assert not (cdir / "enroll.json").exists()
 
 
-def test_register_refuses_a_stanza_name_the_server_would_reject(enroll, tmp_path):
+def test_register_refuses_a_stanza_name_the_server_would_reject(
+    enroll, tmp_path
+):
     """Better to stop here than after an admin has approved something.
 
     The server enforces the same pattern. Letting a bad name through means the
@@ -1275,11 +1288,13 @@ def test_sidecar_and_postgres_share_one_socket_source(after_compose, tmp_path):
         }
     }
     after_compose(None, _enabled_settings(HOST_RUN_DIR=str(tmp_path)), yml, {})
+
     def _sock(svc):
         for v in yml["services"][svc]["volumes"]:
             if v.get("target") == "/var/run/postgresql":
                 return v
         raise AssertionError(f"{svc} has no socket mount")
+
     a, b = _sock("postgres"), _sock("pgbackrest")
     assert (a["type"], a["source"]) == (b["type"], b["source"]), (a, b)
 
@@ -1431,8 +1446,16 @@ def _in_postgres(project, cmd, check=True):
     """Ein Kommando IM postgres-Container ausfuehren."""
     return _run(
         [
-            "docker", "compose", "-p", project.name, "exec", "-T", "postgres",
-            "bash", "-lc", cmd,
+            "docker",
+            "compose",
+            "-p",
+            project.name,
+            "exec",
+            "-T",
+            "postgres",
+            "bash",
+            "-lc",
+            cmd,
         ],
         cwd=project.path,
         timeout=120,
@@ -1489,12 +1512,14 @@ def test_e2e_the_restore_probe_brings_the_backup_up_and_reads_it(
     # Und nichts bleibt liegen: weder Container noch Volume der Probe.
     reste = subprocess.run(
         ["docker", "ps", "-aq", "--filter", "name=verify-"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     assert not reste, f"Container der Probe blieben stehen: {reste}"
     volumes = subprocess.run(
         ["docker", "volume", "ls", "-q", "--filter", "name=verify_"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     ).stdout.strip()
     assert not volumes, f"Volumes der Probe blieben liegen: {volumes}"
 
@@ -1524,7 +1549,9 @@ def test_e2e_archiving_heals_a_missing_stanza(pgbackrest_project):
     archive = f"/var/lib/pgbackrest/archive/{stanza}"
 
     # Vorbedingung: es gibt sie ueberhaupt.
-    assert _in_postgres(project, f"test -d {archive} && echo da").stdout.strip()
+    assert _in_postgres(
+        project, f"test -d {archive} && echo da"
+    ).stdout.strip()
 
     # Archiv weg - UND den Spool leeren.
     #
@@ -1546,11 +1573,15 @@ def test_e2e_archiving_heals_a_missing_stanza(pgbackrest_project):
     #
     # Dieser Test laeuft nach dem PITR-Test, dessen Sicherungen hier also
     # mit weggeraeumt werden duerfen.
-    _in_postgres(project, f"rm -rf {archive} /var/lib/pgbackrest/backup/{stanza}")
+    _in_postgres(
+        project, f"rm -rf {archive} /var/lib/pgbackrest/backup/{stanza}"
+    )
     # Und den Spool: mit archive-async=y reicht der Vordergrundaufruf das
     # Segment nur weiter und meldet Erfolg. Bleiben die Statusdateien liegen,
     # gilt es als erledigt und wird gar nicht erst versucht.
-    _in_postgres(project, "rm -rf /var/spool/pgbackrest/* || true", check=False)
+    _in_postgres(
+        project, "rm -rf /var/spool/pgbackrest/* || true", check=False
+    )
     assert not _in_postgres(
         project, f"test -d {archive} && echo da", check=False
     ).stdout.strip(), "die Stanza liess sich nicht entfernen"
@@ -1572,7 +1603,9 @@ def test_e2e_archiving_heals_a_missing_stanza(pgbackrest_project):
         interval=6.0,
         what="die Stanza wird von der Huelle neu angelegt",
     )
-    assert healed, "die Stanza kam nicht zurueck - die Huelle hat nicht geheilt"
+    assert (
+        healed
+    ), "die Stanza kam nicht zurueck - die Huelle hat nicht geheilt"
 
     # Und sie heilt LAUT: eine stille Reparatur waere fast so schlecht wie ein
     # stiller Ausfall, weil niemand erfaehrt, dass etwas nicht stimmte.
@@ -1611,7 +1644,7 @@ def test_wrapper_fails_loudly_when_the_stanza_cannot_be_created(tmp_path):
         '  echo "ERROR: [055]: backup.info exists but archive.info is missing" >&2\n'
         "  exit 55\n"
         "fi\n"
-        "echo \"FileMissingError: unable to open missing file "
+        'echo "FileMissingError: unable to open missing file '
         "'/var/lib/pgbackrest/archive/demo/archive.info' for read\" >&2\n"
         "exit 103\n",
     )
@@ -1648,7 +1681,9 @@ def test_policy_writes_the_server_value_into_the_settings(tmp_path):
     datei.write_text("")
     config = _FakeConfig(datei)
 
-    tage = p._speichere_vorgabe(config, {"full_days": "21", "full_type": "time"})
+    tage = p._speichere_vorgabe(
+        config, {"full_days": "21", "full_type": "time"}
+    )
 
     assert tage == "21"
     text = datei.read_text()
