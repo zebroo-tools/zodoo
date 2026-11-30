@@ -1475,8 +1475,72 @@ def _verify_start_and_read(postgres_image, volume, mounts, container):
 
 
 # Dockers Antworten auf `rm -f`, die nur heissen "ist schon weg bzw. wird gerade
-# weggeraeumt". Beides ist kein Befund.
-_CLEANUP_HARMLOS = ("No such container", "is already in progress")
+# weggeraeumt". Beides ist kein Befund. "is not running" is docker's answer to
+# `kill` on a container that already stopped - no finding either.
+_CLEANUP_HARMLOS = (
+    "No such container",
+    "is already in progress",
+    "is not running",
+)
+
+# Grace period for `docker stop` before docker sends SIGKILL itself.
+CONTAINER_STOP_GRACE = 30
+
+
+def _docker_attempt(fehler, *cmd, timeout=300):
+    """Run a cleanup docker command; record a failure in `fehler`, never raise.
+
+    Cleanup must not tip the result of a check - but it must not swallow
+    what went wrong either.
+    """
+    try:
+        return _docker(*cmd, check=False, timeout=timeout)
+    except Exception as ex:  # noqa: BLE001 - cleanup tips nothing
+        fehler.append(f"docker {' '.join(cmd)}: {type(ex).__name__}: {ex}")
+        return None
+
+
+def _docker_message(out):
+    return (out.stderr or out.stdout or "").strip()
+
+
+def _cleanup_findings(out):
+    """Lines of a failed cleanup command that are more than "already gone"."""
+    return [
+        z
+        for z in _docker_message(out).splitlines()
+        if z.strip() and not any(h in z for h in _CLEANUP_HARMLOS)
+    ]
+
+
+def _stop_container(name):
+    """Stop a container whose docker client was given up on.
+
+    A timeout in _docker kills only the docker CLIENT; the container behind it
+    keeps running and keeps its memory and I/O. So the container is stopped
+    by name: `docker stop` first, `docker kill` if that does not work.
+    Returns None or a note on what is still running.
+    """
+    fehler = []
+    out = _docker_attempt(
+        fehler,
+        "stop",
+        "-t",
+        str(CONTAINER_STOP_GRACE),
+        name,
+        timeout=CONTAINER_STOP_GRACE + 60,
+    )
+    if out is not None and (not out.returncode or not _cleanup_findings(out)):
+        return None
+    out = _docker_attempt(fehler, "kill", name)
+    if out is not None and (not out.returncode or not _cleanup_findings(out)):
+        return None
+    if out is not None:
+        fehler.append(
+            f"Container {name} nicht gestoppt: "
+            + "\n".join(_cleanup_findings(out))
+        )
+    return "\n".join(fehler)[-1000:]
 
 
 def _verify_cleanup(container, volume):
@@ -1493,24 +1557,17 @@ def _verify_cleanup(container, volume):
     Hilfscontainer.
     """
     fehler = []
-
-    def versuche(*cmd):
-        try:
-            return _docker(*cmd, check=False, timeout=300)
-        except Exception as ex:  # noqa: BLE001 - Aufraeumen kippt nichts
-            fehler.append(f"docker {' '.join(cmd)}: {type(ex).__name__}: {ex}")
-            return None
-
-    def meldung(out):
-        return (out.stderr or out.stdout or "").strip()
-
-    out = versuche("ps", "-aq", "--filter", f"volume={volume}")
+    out = _docker_attempt(fehler, "ps", "-aq", "--filter", f"volume={volume}")
     halter = []
     if out is not None and out.returncode:
-        fehler.append(f"Container am Volume nicht ermittelbar: {meldung(out)}")
+        fehler.append(
+            f"Container am Volume nicht ermittelbar: {_docker_message(out)}"
+        )
     elif out is not None:
         halter = out.stdout.split()
-    out = versuche("rm", "-f", container, f"{container}-restore", *halter)
+    out = _docker_attempt(
+        fehler, "rm", "-f", container, f"{container}-restore", *halter
+    )
     if out is not None and out.returncode:
         # "No such container" fuer laengst entfernte Namen ist hier normal
         # (--rm, oder es kam gar nicht so weit) und kein Befund. Ebenso
@@ -1518,18 +1575,13 @@ def _verify_cleanup(container, volume):
         # Containers raeumt gerade selbst auf. Bleibt dabei etwas haengen, zeigt
         # es spaetestens `volume rm` unten. Alles andere ist der eigentliche
         # Grund, warum das Volume gleich nicht weggeht.
-        rest = [
-            z
-            for z in meldung(out).splitlines()
-            if z.strip() and not any(h in z for h in _CLEANUP_HARMLOS)
-        ]
+        rest = _cleanup_findings(out)
         if rest:
             fehler.append("Container nicht entfernt: " + "\n".join(rest))
-    out = versuche("volume", "rm", "-f", volume)
+    out = _docker_attempt(fehler, "volume", "rm", "-f", volume)
     if out is not None and out.returncode:
         fehler.append(
-            f"Volume {volume} nicht entfernt: "
-            + (out.stderr or out.stdout or "").strip()
+            f"Volume {volume} nicht entfernt: " + _docker_message(out)
         )
     return "\n".join(fehler)[-1000:] or None
 
@@ -2216,17 +2268,41 @@ def _wal_gaps_after_backup(bereiche, starts):
 
 
 def _pgbr_bench_run(umgebung, *args, timeout):
-    """Run one pgbackrest command of the bench against the area's repository."""
-    return _docker(
-        "run",
-        "--rm",
-        *sum((["-v", m] for m in umgebung["mounts"]), []),
-        *_pgbr_als_benutzer(
-            umgebung["pgbackrest_image"], umgebung.get("run_user")
-        ),
-        *args,
-        timeout=timeout,
+    """Run one pgbackrest command of the bench against the area's repository.
+
+    The container gets a fixed name: the run's `container_prefix` (area and
+    run id) plus a counter, so each call is unique and can be found again.
+    If the docker client is abandoned - timeout, Ctrl-C, SIGTERM - the
+    container is stopped by that name; a note on anything left running goes
+    to umgebung["cleanup_errors"]. The exception itself is re-raised, so the
+    callers keep their handling.
+    """
+    umgebung.setdefault(
+        "container_prefix", f"pgbr-bench-{uuid.uuid4().hex[:10]}"
     )
+    umgebung["container_count"] = umgebung.get("container_count", 0) + 1
+    name = f"{umgebung['container_prefix']}-{umgebung['container_count']}"
+    try:
+        return _docker(
+            "run",
+            "--rm",
+            "--name",
+            name,
+            *sum((["-v", m] for m in umgebung["mounts"]), []),
+            *_pgbr_als_benutzer(
+                umgebung["pgbackrest_image"], umgebung.get("run_user")
+            ),
+            *args,
+            timeout=timeout,
+        )
+    except VerifyFailed:
+        # The container has exited already and --rm took it away.
+        raise
+    except BaseException:
+        liegengeblieben = _stop_container(name)
+        if liegengeblieben:
+            umgebung.setdefault("cleanup_errors", []).append(liegengeblieben)
+        raise
 
 
 def _backup_info_bench(umgebung, stanza):
@@ -2567,6 +2643,7 @@ def run_repo_verify_bench(bench, stanza):
         "kind": "repo-verify",
         "store": _store_name(eigen),
     }
+    umgebung = None
     try:
         eigen = _from_envelope(eigen, stanza)
         timeout = _seconds_setting(
@@ -2574,12 +2651,26 @@ def run_repo_verify_bench(bench, stanza):
         )
         modus = _repo_verify_mode(eigen, stanza)
         umgebung = _bench_environment(eigen, stanza, arbeitsordner)
+        umgebung["container_prefix"] = (
+            f"repo-verify-{stanza}-{uuid.uuid4().hex[:10]}"
+        )
         if modus == "incremental":
             _repo_verify_incremental(
                 eigen, umgebung, stanza, timeout, ergebnis
             )
         else:
             _repo_verify_full(umgebung, stanza, timeout, ergebnis)
+    except subprocess.TimeoutExpired as ex:
+        ergebnis["result"] = "failed"
+        gestoppt = (
+            "Pruefcontainer NICHT sicher gestoppt, siehe cleanup_error"
+            if (umgebung or {}).get("cleanup_errors")
+            else "Pruefcontainer gestoppt"
+        )
+        ergebnis["error"] = (
+            f"Zeitlimit {int(ex.timeout)}s erreicht, verify abgebrochen, "
+            f"{gestoppt} (Einstellung repo_verify_timeout)"
+        )
     except VerifyFailed as ex:
         ergebnis["result"] = "failed"
         ergebnis["error"] = str(ex)[-2000:]
@@ -2590,6 +2681,9 @@ def run_repo_verify_bench(bench, stanza):
         )[-2000:]
     finally:
         shutil.rmtree(arbeitsordner, ignore_errors=True)
+        liegengeblieben = (umgebung or {}).get("cleanup_errors")
+        if liegengeblieben:
+            ergebnis["cleanup_error"] = "\n".join(liegengeblieben)[-1000:]
     ergebnis["seconds"] = int(time.time() - begonnen)
     return ergebnis
 

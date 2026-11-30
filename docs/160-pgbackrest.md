@@ -549,6 +549,21 @@ can differ between the primary and the secondary store. Keep it above
 whole seconds greater than zero, like `restore_timeout`; anything else fails
 the area with "repo_verify_timeout … ungueltig" before anything is read.
 
+When the limit runs out, the pgBackRest container is stopped, not only the
+`docker` client that started it. Every container of a `repo-verify` run has a
+fixed name, `repo-verify-<area>-<run id>-<n>`; on a timeout (or Ctrl-C) it gets
+`docker stop`, and `docker kill` if that does not work. The area fails with
+"Zeitlimit … erreicht, verify abgebrochen, Pruefcontainer gestoppt". If the
+container cannot be stopped, the error says "NICHT sicher gestoppt" and the
+proof file carries `cleanup_error` with docker's reason, which the backup
+metrics alarm on. Before this, a timed-out container kept reading — and kept
+its memory — for more than an hour after the area had been given up.
+
+Without `--stanza`, `repo-verify` checks the areas one after the other and
+writes the proof files only after the **last** area. A proof file therefore
+can appear long after its area ended; `checked_at` and `seconds` in the file
+tell when the area itself ran.
+
 #### Incremental `repo-verify` for stores that only grow
 
 By default `repo-verify` reads the **whole** store on every run. On a store
