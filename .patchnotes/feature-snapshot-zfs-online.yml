@@ -1,0 +1,3 @@
+type: feature
+description: "odoo snapshot save legt auf ZFS den Stand ohne Postgres-Stopp an (CHECKPOINT, dann ein atomarer Snapshot von Datenbank und Filestore); --stop liefert das bisherige Verhalten. odoo snapshot restore springt per Sofort-Stopp, Clone und Start zurück, mit pgBackRest inklusive Timeline-Wechsel."
+breaking: false

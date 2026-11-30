@@ -69,16 +69,31 @@ def do_list(config):
 
 @snapshot.command(name="save")
 @click.argument("name", required=False)
+@click.option(
+    "--stop",
+    is_flag=True,
+    help=(
+        "Stop postgres for the snapshot (the previous behaviour). Without it "
+        "a snapshot on ZFS is taken while postgres keeps running (CHECKPOINT, "
+        "then one atomic snapshot of database and filestore). The other "
+        "snapshot backends always stop postgres."
+    ),
+)
 @pass_config
 @click.pass_context
-def snapshot_make(ctx, config, name):
+def snapshot_make(ctx, config, name, stop):
     config.snapshot_manager.assert_environment(config)
     if not name:
         name = arrow.get().strftime("%Y%m%d_%H%M%S")
         click.secho(f"Using {name} as snapshot name")
 
     # remove existing snaps
-    snapshot = config.snapshot_manager.make_snapshot(ctx, config, name)
+    if getattr(config.snapshot_manager, "SUPPORTS_ONLINE", False):
+        snapshot = config.snapshot_manager.make_snapshot(
+            ctx, config, name, stop=stop
+        )
+    else:
+        snapshot = config.snapshot_manager.make_snapshot(ctx, config, name)
     click.secho(f"Made snapshot: {snapshot}", fg="green")
 
 
