@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.19.0
+
+- **Feature**: pgbackrest repo-verify: inkrementeller Modus (repo_verify_mode: incremental) prueft nur noch Sicherungen, die noch nie bestanden haben, und die WAL-Kette per Auflistung
+
+
 ## 12.18.0
 
 - **Feature**: Odoo 19 und Odoo 20 laufen im Container jetzt auch mit neueren Python-Versionen. Getestet sind Odoo 19 mit Python 3.13 und Odoo 20 mit Python 3.14. Auswahl pro Projekt mit `odoo setting ODOO_PYTHON_VERSION=3.13.13`, danach `odoo reload` und `odoo build`. Der Standard bleibt 3.12.11. `odoo reload` liest den erlaubten Bereich aus `odoo/release.py` (`MIN_PY_VERSION`/`MAX_PY_VERSION`) des Projekts und bricht mit einer klaren Meldung ab, wenn die gewählte Version außerhalb liegt. Auf Python 3.14 installiert zodoo libsass 0.23.0 statt der von Odoo gepinnten 0.22.0, die dort nicht baut; für ältere Python-Versionen bleibt alles wie bisher. Prüfen:

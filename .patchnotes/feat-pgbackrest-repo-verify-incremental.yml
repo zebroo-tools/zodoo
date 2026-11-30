@@ -1,3 +1,0 @@
-type: feature
-description: "pgbackrest repo-verify: inkrementeller Modus (repo_verify_mode: incremental) prueft nur noch Sicherungen, die noch nie bestanden haben, und die WAL-Kette per Auflistung"
-breaking: false
