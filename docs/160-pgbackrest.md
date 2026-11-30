@@ -549,6 +549,52 @@ can differ between the primary and the secondary store. Keep it above
 whole seconds greater than zero, like `restore_timeout`; anything else fails
 the area with "repo_verify_timeout … ungueltig" before anything is read.
 
+#### Incremental `repo-verify` for stores that only grow
+
+By default `repo-verify` reads the **whole** store on every run. On a store
+that never deletes anything (object lock, write-once) behind a slow link, that
+run gets longer every week until it no longer fits into the night — raising
+`repo_verify_timeout` only postpones that. For such a store set in the bench
+config, globally or per area in `stanzas`:
+
+```json
+"repo_verify_mode": "incremental",
+"repo_verify_state": "/var/lib/pgbr-bench/repo-verify-state.json"
+```
+
+Then each run:
+
+1. reads the backup labels with `pgbackrest info`,
+2. runs `pgbackrest verify --set <label>` for every set that has **never
+   passed** — that reads the set's own files, the files it references in older
+   sets and the WAL it needs to become consistent,
+3. remembers a set in the state file **right after it passed**. A failed set
+   is read again next time; when `repo_verify_timeout` runs out, the run fails
+   with the open sets listed, and the next run continues where it stopped,
+4. lists the WAL archive (`pgbackrest repo-ls`) and builds the WAL ranges from
+   the file names, by the same rules as `verify` (a new timeline starts a new
+   range, a segment stored twice is a defect and counts as missing). So
+   `wal_gaps` and `wal_gaps_after_backup` keep their meaning.
+
+The result carries `mode`, `sets_verified`, `sets_failed`, `sets_open` and
+`sets_total` in addition. One state file can hold all areas and stores; sets
+that have expired drop out of it. An unreadable state file fails the run
+instead of quietly starting over.
+
+What the incremental mode does **not** cover: bytes that already passed once
+are not read again, and WAL between backup sets is only checked for presence,
+not for its checksum. Bit rot in old objects is then the job of the storage
+itself (e.g. a regular ZFS scrub). Keep the full mode wherever a weekly full
+read still fits.
+
+The first incremental run starts with an empty state and reads every set, so
+it takes as long as a full run. Run it by hand once (it can be split over
+several nights, as progress is kept) before the scheduled run relies on it.
+
+`repo_verify_mode` must be `full` or `incremental`, and `wal_segment_size`
+(bytes, only needed for clusters not using 16 MiB segments) a power of two;
+anything else fails the area before anything is read.
+
 A hard abort — SIGKILL, the OOM killer, a reboot — skips the cleanup and leaves
 no note. So every probe first looks for `verify_*` volumes older than 12 hours
 and lists them as `leftovers` in its proof file (and in yellow after the

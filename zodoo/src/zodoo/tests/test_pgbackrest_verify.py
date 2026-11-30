@@ -2152,3 +2152,330 @@ def test_the_fresh_volume_is_chowned_by_number_not_by_name(monkeypatch):
     chowns = [a for a in docker.aufrufe if "chown" in a]
     assert chowns, docker.aufrufe
     assert f"{lp.PGBR_UID}:{lp.PGBR_UID}" in chowns[0]
+
+
+# --- incremental mode -------------------------------------------------------
+#
+# On an append-only store behind a slow link a full verify reads the whole
+# store every week, and the store only grows. The incremental mode reads each
+# backup set once and checks the WAL chain by listing it.
+
+SETS = ["20261101-020006F", "20261101-020006F_20261102-020004D"]
+
+
+def _info_with_labels(*labels, start="000000010000000000000003"):
+    return json.dumps(
+        [
+            {
+                "db": [{"id": 1, "version": "17"}],
+                "backup": [
+                    {
+                        "label": label,
+                        "database": {"id": 1},
+                        "archive": {"start": start},
+                    }
+                    for label in labels
+                ],
+            }
+        ]
+    )
+
+
+def _listing(*segments, archive="17-1"):
+    """repo-ls output with one WAL file per segment name."""
+    eintraege = {archive: {"type": "path"}}
+    for seg in segments:
+        name = f"{archive}/{seg[:16]}/{seg}-{'a' * 40}.gz"
+        eintraege[name] = {"type": "file", "size": 1, "time": 1}
+    return json.dumps(eintraege)
+
+
+CHAIN = _listing(
+    "000000010000000000000003",
+    "000000010000000000000004",
+    "000000010000000000000005",
+)
+
+
+def _incremental(
+    monkeypatch, tmp_path, labels=SETS, listing=CHAIN, per_set=None
+):
+    """Fake docker for the incremental mode; returns (bench, calls)."""
+    _fake_bench_environment(monkeypatch, "")
+    aufrufe = []
+    per_set = per_set or {}
+
+    def docker(*args, **kw):
+        aufrufe.append((args, kw.get("timeout")))
+        if "info" in args:
+            return mock.Mock(stdout=_info_with_labels(*labels), stderr="")
+        if "repo-ls" in args:
+            return mock.Mock(stdout=listing, stderr="")
+        label = args[args.index("--set") + 1]
+        antwort = per_set.get(label, AUSGABE_SAUBER)
+        if isinstance(antwort, Exception):
+            raise antwort
+        return mock.Mock(stdout=antwort, stderr="")
+
+    monkeypatch.setattr(lp, "_docker", docker)
+    bench = dict(
+        BENCH_S3,
+        store="zweitbestand",
+        repo_verify_mode="incremental",
+        repo_verify_state=str(tmp_path / "state.json"),
+    )
+    return bench, aufrufe
+
+
+def _verified_sets(aufrufe):
+    return [a[a.index("--set") + 1] for a, _ in aufrufe if "--set" in a]
+
+
+def test_an_unknown_mode_is_a_config_error(monkeypatch):
+    _fake_bench_environment(monkeypatch, AUSGABE_SAUBER)
+    e = lp.run_repo_verify_bench(
+        dict(BENCH_S3, repo_verify_mode="schnell"), "kunde-a"
+    )
+    assert e["result"] == "failed"
+    assert "repo_verify_mode" in e["error"]
+
+
+def test_the_incremental_mode_needs_a_state_file(monkeypatch):
+    _fake_bench_environment(monkeypatch, AUSGABE_SAUBER)
+    e = lp.run_repo_verify_bench(
+        dict(BENCH_S3, repo_verify_mode="incremental"), "kunde-a"
+    )
+    assert e["result"] == "failed"
+    assert "repo_verify_state" in e["error"]
+
+
+def test_the_full_mode_stays_the_default(monkeypatch):
+    gerufen = []
+    _fake_bench_environment(monkeypatch, AUSGABE_SAUBER)
+    monkeypatch.setattr(
+        lp,
+        "_docker",
+        lambda *a, **kw: gerufen.append(a)
+        or mock.Mock(stdout=AUSGABE_SAUBER, stderr=""),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["result"] == "passed"
+    assert "mode" not in e
+    assert not any("--set" in a for a in gerufen)
+
+
+def test_the_first_run_verifies_every_set(monkeypatch, tmp_path):
+    bench, aufrufe = _incremental(monkeypatch, tmp_path)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "passed", e
+    assert _verified_sets(aufrufe) == SETS
+    assert e["sets_verified"] == SETS
+    assert e["sets_total"] == 2
+    assert e["wal_gaps"] == 0
+    assert e["wal_gaps_after_backup"] == 0
+    zustand = json.loads((tmp_path / "state.json").read_text())
+    assert set(zustand["zweitbestand"]["kunde-a"]["verified"]) == set(SETS)
+
+
+def test_the_next_run_reads_only_new_sets(monkeypatch, tmp_path):
+    bench, _ = _incremental(monkeypatch, tmp_path)
+    lp.run_repo_verify_bench(bench, "kunde-a")
+
+    neu = "20261101-020006F_20261103-020003D"
+    bench, aufrufe = _incremental(monkeypatch, tmp_path, labels=SETS + [neu])
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "passed"
+    assert _verified_sets(aufrufe) == [neu]
+    assert e["sets_total"] == 3
+
+
+def test_nothing_new_still_checks_the_wal_chain(monkeypatch, tmp_path):
+    bench, _ = _incremental(monkeypatch, tmp_path)
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    luecke = _listing("000000010000000000000003", "000000010000000000000005")
+    bench, aufrufe = _incremental(monkeypatch, tmp_path, listing=luecke)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert _verified_sets(aufrufe) == []
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+
+
+def test_a_failed_set_is_not_remembered(monkeypatch, tmp_path):
+    bench, _ = _incremental(
+        monkeypatch, tmp_path, per_set={SETS[0]: AUSGABE_KAPUTT}
+    )
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert e["sets_failed"] == [SETS[0]]
+    assert e["sets_verified"] == [SETS[1]]
+    assert "No usable backup.info" in e["error"]
+
+    # Next run: the failed set is read again.
+    bench, aufrufe = _incremental(monkeypatch, tmp_path)
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    assert _verified_sets(aufrufe) == [SETS[0]]
+
+
+def test_an_aborted_set_fails_and_is_read_again(monkeypatch, tmp_path):
+    bench, _ = _incremental(
+        monkeypatch, tmp_path, per_set={SETS[1]: AUSGABE_ABGEBROCHEN}
+    )
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert e["sets_failed"] == [SETS[1]]
+    assert "nicht durchgelaufen" in e["error"]
+
+
+def test_a_docker_error_on_one_set_does_not_stop_the_others(
+    monkeypatch, tmp_path
+):
+    bench, _ = _incremental(
+        monkeypatch,
+        tmp_path,
+        per_set={SETS[0]: lp.VerifyFailed("rc=56 not a valid backup label")},
+    )
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert e["sets_failed"] == [SETS[0]]
+    assert e["sets_verified"] == [SETS[1]]
+
+
+def test_a_timeout_keeps_the_progress(monkeypatch, tmp_path):
+    """Hitting the limit fails the run, but the next one continues."""
+    bench, _ = _incremental(
+        monkeypatch,
+        tmp_path,
+        per_set={SETS[1]: lp.subprocess.TimeoutExpired(["docker"], 1)},
+    )
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert e["sets_verified"] == [SETS[0]]
+    assert e["sets_open"] == [SETS[1]]
+    assert "Zeitlimit" in e["error"]
+
+    bench, aufrufe = _incremental(monkeypatch, tmp_path)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "passed"
+    assert _verified_sets(aufrufe) == [SETS[1]]
+
+
+def test_each_set_gets_only_the_remaining_time(monkeypatch, tmp_path):
+    uhr = iter([0, 0, 100, 100, 100, 100])
+    monkeypatch.setattr(lp.time, "monotonic", lambda: next(uhr))
+    bench, aufrufe = _incremental(monkeypatch, tmp_path)
+    bench["repo_verify_timeout"] = 1000
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    zeiten = [t for a, t in aufrufe if "--set" in a]
+    assert zeiten == [1000, 900]
+
+
+def test_expired_sets_drop_out_of_the_state(monkeypatch, tmp_path):
+    bench, _ = _incremental(monkeypatch, tmp_path)
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    bench, _ = _incremental(monkeypatch, tmp_path, labels=SETS[1:])
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    zustand = json.loads((tmp_path / "state.json").read_text())
+    assert list(zustand["zweitbestand"]["kunde-a"]["verified"]) == SETS[1:]
+
+
+def test_areas_and_stores_share_one_state_file(monkeypatch, tmp_path):
+    bench, _ = _incremental(monkeypatch, tmp_path)
+    lp.run_repo_verify_bench(bench, "kunde-a")
+    lp.run_repo_verify_bench(bench, "kunde-b")
+    lp.run_repo_verify_bench(dict(bench, store="erstbestand"), "kunde-a")
+    zustand = json.loads((tmp_path / "state.json").read_text())
+    assert set(zustand) == {"zweitbestand", "erstbestand"}
+    assert set(zustand["zweitbestand"]) == {"kunde-a", "kunde-b"}
+
+
+def test_an_unreadable_state_file_fails_instead_of_starting_over(
+    monkeypatch, tmp_path
+):
+    bench, aufrufe = _incremental(monkeypatch, tmp_path)
+    (tmp_path / "state.json").write_text("{kaputt")
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert "repo_verify_state" in e["error"]
+    assert _verified_sets(aufrufe) == []
+
+
+def test_wal_ranges_follow_the_log_file_boundary():
+    """...00FF is followed by the next log file's ...0000 (16 MiB segments)."""
+    liste = json.loads(
+        _listing(
+            "0000000100000001000000FE",
+            "0000000100000001000000FF",
+            "000000010000000200000000",
+        )
+    )
+    bereiche, meldungen = lp._wal_ranges_from_listing(
+        liste, lp.WAL_SEGMENT_SIZE
+    )
+    assert meldungen == []
+    assert bereiche == [
+        {
+            "archive": "17-1",
+            "von": "0000000100000001000000FE",
+            "bis": "000000010000000200000000",
+        }
+    ]
+
+
+def test_a_larger_segment_size_wraps_earlier():
+    """With 64 MiB segments a log file holds 0x40 of them."""
+    liste = json.loads(
+        _listing("00000001000000010000003F", "000000010000000200000000")
+    )
+    bereiche, _ = lp._wal_ranges_from_listing(liste, 64 * 1024 * 1024)
+    assert len(bereiche) == 1
+
+
+def test_a_timeline_switch_starts_a_new_range():
+    liste = json.loads(
+        _listing("000000010000000000000005", "000000020000000000000006")
+    )
+    bereiche, _ = lp._wal_ranges_from_listing(liste, lp.WAL_SEGMENT_SIZE)
+    assert len(bereiche) == 2
+
+
+def test_a_duplicate_segment_is_a_defect_and_a_gap():
+    """Like pgBackRest: two copies of one segment count as missing."""
+    liste = json.loads(CHAIN)
+    liste["17-1/0000000100000000/000000010000000000000004-" + "b" * 40] = {
+        "type": "file"
+    }
+    bereiche, meldungen = lp._wal_ranges_from_listing(
+        liste, lp.WAL_SEGMENT_SIZE
+    )
+    assert len(bereiche) == 2
+    assert "doppeltes WAL-Segment 000000010000000000000004" in meldungen[0]
+
+
+def test_a_duplicate_segment_fails_the_run(monkeypatch, tmp_path):
+    liste = json.loads(CHAIN)
+    liste["17-1/0000000100000000/000000010000000000000004-" + "b" * 40] = {
+        "type": "file"
+    }
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=json.dumps(liste))
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "failed"
+    assert "doppeltes WAL-Segment" in e["error"]
+
+
+def test_archive_ids_are_kept_apart_and_other_files_ignored():
+    liste = json.loads(CHAIN)
+    liste.update(
+        json.loads(_listing("000000020000000000000030", archive="18-2"))
+    )
+    liste["archive.info"] = {"type": "file"}
+    liste["17-1/0000000100000000/000000010000000000000003.00000028.backup"] = {
+        "type": "file"
+    }
+    bereiche, _ = lp._wal_ranges_from_listing(liste, lp.WAL_SEGMENT_SIZE)
+    assert [b["archive"] for b in bereiche] == ["17-1", "18-2"]
+
+
+@pytest.mark.parametrize("wert", [0, 3, True, "16M", 2**33])
+def test_an_invalid_wal_segment_size_is_named(wert):
+    with pytest.raises(lp.VerifyFailed, match="wal_segment_size"):
+        lp._wal_segment_size({"wal_segment_size": wert}, "kunde-a")
