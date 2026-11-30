@@ -603,6 +603,19 @@ def _perform_restore(
             f"{what}.",
             fg="red",
         )
+        if target_name:
+            mark = _filestore_mark_for(config, target_name)
+            if mark:
+                click.secho(
+                    f"The filestore is rewound as well, from {mark}.",
+                    fg="yellow",
+                )
+            else:
+                click.secho(
+                    f"There is no filestore mark for '{target_name}': only "
+                    "the database goes back, attachments stay as they are.",
+                    fg="red",
+                )
         if not keep_previous:
             # Worth saying out loud, because it differs from what the barman
             # path did: that one staged the recovery elsewhere and kept the old
@@ -713,6 +726,12 @@ def _perform_restore(
             "`odoo pgbackrest info` and the log in "
             "$HOST_RUN_DIR/pgbackrest.logs."
         )
+
+    if target_name:
+        # Odoo is still down here, and the database restore went through -
+        # the one moment the filestore can be swapped without anybody
+        # writing to it.
+        _rewind_filestore(config, target_name)
 
     # pgbackrest writes recovery.signal and the restore_command into
     # postgresql.auto.conf itself, so unlike the barman path there is nothing
@@ -2929,6 +2948,106 @@ def create_update_safepoint(config):
         )
         return None
     return marker
+
+
+def create_update_filestore_mark(config, marker):
+    """Hardlink-copy the filestore next to itself, named after ``marker``.
+
+    A rollback to ``marker`` swaps this copy back in, so attachments rewind
+    together with the database. Returns the mark path, or None - then the
+    update still goes ahead, and a rollback rewinds the database only.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        mark = lib_filestore.create_mark(db_dir, marker)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not create a filestore mark ({ex}). A rollback to "
+            f"'{marker}' will rewind the DATABASE ONLY - attachments stay on "
+            "the post-update state.",
+            fg="yellow",
+        )
+        return None
+    click.secho(f"Filestore mark set: {mark}", fg="green")
+    return mark
+
+
+def discard_update_filestore_marks(config):
+    """After a good update: drop marks and swapped-out filestores of this db.
+
+    Never raises - the update has succeeded, a leftover directory must not
+    turn that into a failure (or, worse, into a rollback offer).
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None:
+        return
+    try:
+        removed = lib_filestore.discard_marks(db_dir)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not remove old filestore marks next to {db_dir} ({ex}); "
+            "remove them by hand to free the directory entries.",
+            fg="yellow",
+        )
+        return
+    for path in removed:
+        click.secho(f"Removed filestore mark {path}", fg="yellow")
+
+
+def _filestore_mark_for(config, target_name):
+    """Path of the filestore mark for ``target_name`` if there is one."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None or not target_name:
+        return None
+    mark = lib_filestore.mark_path(db_dir, target_name)
+    return mark if mark.is_dir() else None
+
+
+def _rewind_filestore(config, target_name):
+    """Swap the filestore mark for ``target_name`` in. Odoo must be down.
+
+    Without a mark only the database was rewound; that is said loudly, since
+    the result then has missing and orphaned attachments.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        failed = lib_filestore.restore_mark(db_dir, target_name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"FILESTORE NOT REWOUND: swapping in the mark for "
+            f"'{target_name}' failed ({ex}). The database is on the restore "
+            "point, the filestore is not - check the directories next to "
+            f"{db_dir} before Odoo writes new attachments.",
+            fg="red",
+        )
+        return False
+    if failed is None:
+        click.secho(
+            f"FILESTORE NOT REWOUND: there is no filestore mark for "
+            f"'{target_name}'. Only the database went back; attachments "
+            "added by the update stay as orphans and attachments it removed "
+            "are missing.",
+            fg="red",
+        )
+        return False
+    click.secho(
+        f"Filestore rewound to '{target_name}'. The replaced filestore is "
+        f"kept as {failed} until the next successful update.",
+        fg="green",
+    )
+    return True
 
 
 def offer_safepoint_rollback(ctx, config, marker, non_interactive):

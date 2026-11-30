@@ -826,6 +826,37 @@ first, and offers to rewind to it if the update fails. The marker's WAL segment
 is switched and verified as archived before the update starts — an unarchived
 marker cannot be recovered to.
 
+```text
+pgBackRest update safepoint set: pre_update_20261130120000
+Filestore mark set: <ODOO_FILES>/filestore/.<db>.mark-pre_update_20261130120000
+```
+
+### The filestore goes back too
+
+Attachments live outside the database. Rewinding only the database would leave
+the filestore on the post-update state: files the update removed are missing,
+files it added are orphaned. So right after the restore point the guard takes a
+**filestore mark** — a hardlink copy of `filestore/<db>` next to it. Attachment
+files are named after their content and never changed in place, so the mark
+costs directory entries only, no data, and is done in about a second even for
+large filestores.
+
+`odoo pgbackrest restore --target-name <marker>` — interactive after a failed
+update, or non-interactive as `odoo -f pgbackrest restore --target-name
+<marker>` — swaps the mark back in once the database restore has succeeded and
+before Odoo starts again. Restores by `--target-time` or to a backup leave the
+filestore alone.
+
+| Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                          |
+| ---------------------------------------- | --------------------------------------------- | -------------------------------- |
+| `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update |
+| `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update |
+
+If the mark cannot be taken (no host-side filestore, a legacy `<db> ->
+_common` symlink — run `odoo filestore unshare` —, a filesystem without
+hardlinks), the update still runs and says so; a later rollback then rewinds
+the database only and prints `FILESTORE NOT REWOUND` in red.
+
 ## Migrating from barman
 
 The barman catalogue is **not** migrated. pgbackrest starts a fresh stanza with
