@@ -121,6 +121,7 @@ def _compare(project):
         "SELECT string_agg(store_fname, ' ') FROM ir_attachment "
         "WHERE store_fname IS NOT NULL",
     )
+    assert "(1 row)" in out, out
     rows = set(STORE_FNAME.findall(out))
     files = _files(project)
     return sorted(rows - files), sorted(files - rows)
@@ -132,6 +133,27 @@ def _hidden(project) -> list[str]:
         p.name
         for p in db_dir.parent.iterdir()
         if p.name.startswith(f".{db_dir.name}.")
+    )
+
+
+def _down(project):
+    """`odoo down` in devmode kills first; a helper container that exits on
+    its own meanwhile makes the kill fail. The second call finds nothing left
+    to kill and succeeds."""
+    if project.run_force("down", check=False, timeout=300).returncode:
+        project.run_force("down", timeout=300)
+
+
+def _postgres_only(project):
+    """Start postgres alone and wait until it takes queries. Right after a
+    restart it is still recovering and `odoo psql` prints an error instead of
+    rows, which would read as an empty ir_attachment."""
+    project.run("up", "-d", "postgres", timeout=60 * 10)
+    _retry(
+        lambda: "db_ready" in _sql(project, "SELECT 'db_ready'", check=False),
+        timeout=300,
+        interval=5,
+        what="postgres to accept queries",
     )
 
 
@@ -184,8 +206,8 @@ def test_e2e_failed_update_rewinds_the_filestore(pgbackrest_project):
     assert "20" in probes.split()
 
     # Odoo itself must not write to the filestore while we compare.
-    project.run_force("down", timeout=300)
-    project.run("up", "-d", "postgres", timeout=60 * 10)
+    _down(project)
+    _postgres_only(project)
     baseline = _compare(project)
     baseline_files = _files(project)
     print(f"baseline missing/orphans: {len(baseline[0])}/{len(baseline[1])}")
@@ -222,8 +244,8 @@ def test_e2e_failed_update_rewinds_the_filestore(pgbackrest_project):
         interval=5,
         what="postgres to promote after the restore",
     )
-    project.run_force("down", timeout=300)
-    project.run("up", "-d", "postgres", timeout=60 * 10)
+    _down(project)
+    _postgres_only(project)
 
     missing, orphans = _compare(project)
     print(f"after rollback missing/orphans: {len(missing)}/{len(orphans)}")
