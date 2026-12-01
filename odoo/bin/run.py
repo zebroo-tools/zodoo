@@ -9,6 +9,7 @@ from tools import (
 )
 from tools import set_proxy_update_modules
 from tools import set_warmup_in_progress, signal_warmup_done
+from tools import web_slot_port_args
 
 # Gate external traffic at the bundled nginx proxy as the *very first*
 # thing we do: prepare_run() + pregenerate can together take 30–60 s,
@@ -22,7 +23,15 @@ from tools import set_warmup_in_progress, signal_warmup_done
 # ZODOO_DEVMODE controls the zodoo CLI's git-branch tracking and is
 # unrelated to how Odoo itself runs.
 _DEVMODE = os.getenv("DEVMODE") == "1"
-if not is_odoo_cronjob and not is_odoo_queuejob and not _DEVMODE:
+# A standby web process (web handover, see supervisor.py) starts while the
+# old one still serves the traffic: it must not gate the proxy.
+_STANDBY = os.getenv("ZODOO_WEB_STANDBY") == "1"
+if (
+    not is_odoo_cronjob
+    and not is_odoo_queuejob
+    and not _DEVMODE
+    and not _STANDBY
+):
     set_warmup_in_progress()
 
 try:
@@ -67,7 +76,16 @@ if _DEVMODE:
 # rund 4000 Logzeilen pro Minute, nach der Umstellung 180.
 LEVEL = os.getenv("ODOO_LOG_LEVEL", "info")
 
-set_proxy_update_modules(False)
+if not _STANDBY:
+    set_proxy_update_modules(False)
+
+# Web handover slot b: same config, ports + ZODOO_WEB_PORT_OFFSET. Also
+# points the warmup (_touch) at the slot's own port.
+SLOT_ARGS = (
+    web_slot_port_args()
+    if not is_odoo_cronjob and not is_odoo_queuejob
+    else []
+)
 
 # Asset pre-generation moved to supervisor._pregenerate() (Phase 0) — it
 # runs there once in an isolated odoo-shell subprocess BEFORE any role
@@ -92,5 +110,6 @@ exec_odoo(
     f"--log-level={LEVEL}",
     f"--log-handler=:{LEVEL.upper()}",
     f"--log-handler=werkzeug:{LEVEL.upper()}",
+    *SLOT_ARGS,
     touch_url=TOUCH_URL,
 )

@@ -222,6 +222,15 @@ limited — updates and migrations are expected to be memory hungry.
 | `ODOO_READY_TIMEOUT_S` | `60`             | Seconds to wait for Odoo to become reachable. |
 | `ODOO_WARMUP_REQUESTS` | worker count     | Total warmup requests to send.                |
 
+## Web handover (`odoo handover`)
+
+| Setting                         | Default | Description                                                             |
+| ------------------------------- | ------- | ----------------------------------------------------------------------- |
+| `ODOO_HANDOVER_PORT_OFFSET`     | `100`   | Port offset of the second web process (http and gevent port).           |
+| `ODOO_HANDOVER_READY_TIMEOUT_S` | `300`   | Seconds the second web process may take until `/web/login` answers.     |
+| `ODOO_HANDOVER_SWITCH_WAIT_S`   | `3`     | Seconds after the switch before draining (the proxy re-reads each 1 s). |
+| `ODOO_HANDOVER_DRAIN_TIMEOUT_S` | `120`   | Seconds the old process may finish open requests before it is stopped.  |
+
 ## Extra Odoo config
 
 Append arbitrary Odoo server config via settings:

@@ -41,6 +41,58 @@ Stop containers without removing them.
 Restart containers. Every run is recorded in the
 [command log](#command-log-odoo-commandslog).
 
+`odoo restart --zero-downtime` (`-Z`) restarts only the Odoo processes inside
+the running container, without downtime. It is the same as `odoo handover`.
+
+### `odoo handover [STEP] [-m/--scan-modules]`
+
+Swaps the Odoo web process without downtime. Users keep working; at most a
+websocket reconnects.
+
+1. A second web process starts in the same container. It listens on the
+   normal ports + `ODOO_HANDOVER_PORT_OFFSET` (default 100, so 8169/8172) and
+   loads the code that is on disk now.
+2. As soon as it answers on `/web/login`, the proxy sends all new requests to
+   it.
+3. The old process finishes its open requests (at most
+   `ODOO_HANDOVER_DRAIN_TIMEOUT_S`) and stops.
+4. The cron and queue job workers restart, so they run the new code too.
+
+The next handover goes back to the normal ports. A container restart always
+starts on the normal ports.
+
+Each step can also run alone, e.g. to check something between the steps:
+
+| `STEP`         | What it does                                                      |
+| -------------- | ----------------------------------------------------------------- |
+| `all`          | Default: `standby`, `switch`, `retire`.                           |
+| `standby`      | Start the second web process and wait until it answers.           |
+| `scan-modules` | Update the Apps list (`update_list`), so new modules show up.     |
+| `switch`       | Send the traffic to the second web process.                       |
+| `retire`       | Drain and stop the old web process, restart cron/queue workers.   |
+| `abort`        | Stop a standby process, or after `switch` go back to the old one. |
+| `status`       | Show the active slot and running roles.                           |
+
+**Install a new module without downtime:**
+
+1. Put the module into the project (e.g. `git pull`, `gimera apply`).
+2. Run `odoo handover -m`. The new web process sees the module, and the Apps
+   list contains it.
+3. Install the module in Odoo under **Apps**.
+
+Limits:
+
+- The code must come from the mounted project folder (`SRC_EXTRA=1`, the
+  default). An image with baked-in code (bakery, `SRC_EXTRA=0`) needs a new
+  container and therefore a normal restart.
+- New Python packages need `odoo build`; a handover does not install them.
+- Changed code of _installed_ modules runs against the old database schema
+  until `odoo update`. Use a handover for new modules and code changes that
+  need no update.
+- The container needs RAM for two web processes for the duration of the
+  handover.
+- Needs the zodoo proxy and Odoo 14 or newer.
+
 ### `odoo build [machines...]`
 
 Build Docker images locally. Required after Dockerfile changes.
