@@ -1,3 +1,3 @@
 type: feature
-description: "Update-Guard: Ein Rollback per `odoo pgbackrest restore --target-name <marker>` setzt jetzt auch den Filestore auf den Stand vor dem Update zurück (Hardlink-Marke)."
+description: "Update-Guard (`PGBR_GUARD_UPDATE=1`): `odoo update` legt neben dem Restore-Point eine Hardlink-Marke des Filestores an (Ausgabe `Filestore mark set: …`). Ein Rollback per Rückfrage oder `odoo -f pgbackrest restore --target-name <marker>` setzt den Filestore mit zurück (grün `Filestore rewound to …`). Ohne Marke (Standard-Image, Symlink-Filestore, keine Hardlinks) warnt das Update gelb, der Rollback setzt nur die DB zurück (rot `FILESTORE NOT REWOUND`). `odoo filestore dedup` überspringt Verzeichnisse, die mit einem Punkt beginnen."
 breaking: false

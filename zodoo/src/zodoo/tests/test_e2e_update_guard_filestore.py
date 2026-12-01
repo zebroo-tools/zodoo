@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from ..myconfigparser import MyConfigParser
 from .conftest import requires_full_stack
 from .test_lib_pgbackrest import _retry, _sql
 
@@ -89,14 +90,12 @@ def _write_probe(addons: Path, version: str, broken: bool):
         shutil.rmtree(migrations)
 
 
-def _run_settings(project) -> dict:
-    path = Path.home() / ".odoo" / "run" / project.name / "settings"
-    values = {}
-    for line in path.read_text().splitlines():
-        if "=" in line and not line.startswith("#"):
-            key, value = line.split("=", 1)
-            values[key.strip()] = value.strip()
-    return values
+def _run_settings(project):
+    """The merged settings `odoo reload` wrote (``files["settings"]`` in
+    consts), read with zodoo's own parser."""
+    return MyConfigParser(
+        Path.home() / ".odoo" / "run" / project.name / "settings"
+    )
 
 
 def _filestore_dir(project) -> Path:

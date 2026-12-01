@@ -166,7 +166,7 @@ def test_restore_by_target_name_rewinds_the_filestore(config, monkeypatch):
     monkeypatch.setattr(
         pgbr.Commands, "invoke", lambda *a, **kw: calls.append(a[1])
     )
-    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "_pgbr_oneoff", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "_wait_until_promoted", lambda *a, **kw: True)
     config.force = True
@@ -186,7 +186,7 @@ def test_restore_by_target_time_leaves_the_filestore_alone(
     after_update = _listing(db_dir)
 
     monkeypatch.setattr(pgbr.Commands, "invoke", lambda *a, **kw: None)
-    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "_pgbr_oneoff", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "_wait_until_promoted", lambda *a, **kw: True)
     config.force = True
@@ -211,7 +211,7 @@ def test_failed_database_restore_leaves_the_filestore_alone(
         raise subprocess.CalledProcessError(1, "pgbackrest")
 
     monkeypatch.setattr(pgbr.Commands, "invoke", lambda *a, **kw: None)
-    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(pgbr, "__dc", lambda *a, **kw: None)
     monkeypatch.setattr(pgbr, "_pgbr_oneoff", fail)
     config.force = True
 
@@ -280,7 +280,7 @@ def test_dedup_skips_marks(config, capsys):
     mark = pgbr.create_update_filestore_mark(config, MARKER)
     capsys.readouterr()
 
-    fs.dedup.callback.__wrapped__(config)
+    fs.dedup_databases(config)
 
     out = capsys.readouterr().out
     assert "db1:" in out
