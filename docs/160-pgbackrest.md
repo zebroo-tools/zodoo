@@ -857,6 +857,10 @@ _common` symlink — run `odoo filestore unshare` —, a filesystem without
 hardlinks), the update still runs and says so; a later rollback then rewinds
 the database only and prints `FILESTORE NOT REWOUND` in red.
 
+This includes projects on the standard image (`ODOO_STANDARD_IMAGE=1`): their
+filestore lives in the named volume `odoo-standard-data`, which the host CLI
+cannot reach, so there the guard protects the database only.
+
 ## Migrating from barman
 
 The barman catalogue is **not** migrated. pgbackrest starts a fresh stanza with
