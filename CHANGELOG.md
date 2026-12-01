@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.20.0
+
+- **Feature**: Neuer Befehl `odoo handover` (bzw. `odoo restart --zero-downtime`): Odoo-Webprozess ohne Ausfall tauschen. Ein zweiter Webprozess startet im Container auf eigenen Ports (+ODOO_HANDOVER_PORT_OFFSET), der Proxy schaltet um, sobald er antwortet, der alte Prozess beendet offene Requests und stoppt; Cron- und Queuejob-Worker starten danach neu. Einzelschritte: standby, scan-modules, switch, retire, abort, status. Mit `odoo handover -m` wird vor dem Umschalten die App-Liste aktualisiert, neue Module lassen sich dann direkt über Apps installieren.
+
+
 ## 12.19.1
 
 - **Fix**: pgbackrest repo-verify: bei Ablauf von repo_verify_timeout wird der Prüfcontainer gestoppt (docker stop, notfalls docker kill) statt nur der docker-Client; Container laufen mit festem Namen, ein nicht stoppbarer Container steht als cleanup_error im Ergebnis
