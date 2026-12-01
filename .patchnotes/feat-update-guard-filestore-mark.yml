@@ -1,3 +1,0 @@
-type: feature
-description: "Update-Guard: Ein Rollback per `odoo pgbackrest restore --target-name <marker>` setzt jetzt auch den Filestore auf den Stand vor dem Update zurück (Hardlink-Marke)."
-breaking: false
