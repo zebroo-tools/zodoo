@@ -3007,8 +3007,7 @@ def _filestore_mark_for(config, target_name):
     db_dir = lib_filestore.db_filestore_dir(config)
     if db_dir is None or not target_name:
         return None
-    mark = lib_filestore.mark_path(db_dir, target_name)
-    return mark if mark.is_dir() else None
+    return lib_filestore.find_mark(db_dir, target_name)
 
 
 def _rewind_filestore(config, target_name):

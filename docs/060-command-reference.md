@@ -447,7 +447,9 @@ and therefore belongs to the instance or to the CI system after a restore.
 ### `odoo filestore dedup`
 
 Hardlink per-database filestores into the shared `_common` pool. Skips
-directories that are still symlinks and asks you to run `unshare` first.
+directories that are still symlinks and asks you to run `unshare` first, and
+hidden directories (names starting with `.`, such as the update guard's
+filestore marks).
 
 ### `odoo filestore unshare [-a/--all]`
 
