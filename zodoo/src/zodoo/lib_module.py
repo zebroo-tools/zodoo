@@ -1269,9 +1269,16 @@ def update(
                     config
                 )
                 if safepoint_marker:
+                    # zCloud's autoupdate greps this exact line for the
+                    # marker - keep its wording.
                     click.secho(
                         f"pgBackRest update safepoint set: {safepoint_marker}",
                         fg="green",
+                    )
+                    # Taken after the restore point (writers are down), so
+                    # the mark never lacks a file the database refers to.
+                    lib_pgbackrest.create_update_filestore_mark(
+                        config, safepoint_marker
                     )
         manifest = MANIFEST()
         if manifest.get("before-odoo-update", []) and not no_scripts:
@@ -1365,6 +1372,11 @@ def update(
         click.secho(
             f"Update done at {date} - duration {duration}s", fg="yellow"
         )
+        if not dry_run:
+            from . import lib_pgbackrest
+
+            if lib_pgbackrest.guard_update_enabled(config):
+                lib_pgbackrest.discard_update_filestore_marks(config)
         if not no_progress:
             click.secho("Update-log here: ./update.log")
     except Exception:
