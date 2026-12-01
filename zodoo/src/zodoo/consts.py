@@ -172,3 +172,17 @@ default_commands = {
 }
 
 FILE_DIRHASHES = ".dirhashes"
+
+
+# Steps of `odoo handover` (zero-downtime web swap). Everything except "all"
+# is a verb of the in-container supervisor (odoo/bin/supervisor.py,
+# HANDOVER_VERBS / status); "all" maps to its "handover" verb.
+HANDOVER_STEPS = (
+    "all",
+    "status",
+    "standby",
+    "scan-modules",
+    "switch",
+    "retire",
+    "abort",
+)
