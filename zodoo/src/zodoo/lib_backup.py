@@ -86,6 +86,12 @@ def _dump_files_info(dumps_path, now=None):
     Unlike _get_dump_files the values are not humanized, so a caller (for
     example the hosting shop) can rely on them. Only regular files are
     listed; folders such as the filestore copy of "backup files" are skipped.
+    Symlinks are skipped too: the shop streams the listed path, and a link
+    could point to any file outside the dumps folder.
+
+    It deliberately does not share code with _get_dump_files: that one also
+    lists folders, sorts by ctime and feeds the restore selection, so a
+    common base would change the restore behaviour.
     """
     dumps_path = Path(dumps_path)
     if not dumps_path.is_dir():
@@ -93,7 +99,7 @@ def _dump_files_info(dumps_path, now=None):
     now = now if now is not None else datetime.now().timestamp()
     result = []
     for file in dumps_path.iterdir():
-        if not file.is_file():
+        if file.is_symlink() or not file.is_file():
             continue
         stat = file.stat()
         result.append(

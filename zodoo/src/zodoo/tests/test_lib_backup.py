@@ -161,6 +161,16 @@ def test_show_dumps_json_respects_limit_and_empty(tmp_path):
     assert len(json.loads(res.output)) == 2
 
 
+def test_dump_files_info_skips_symlinks(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    dumps = tmp_path / "dumps"
+    dumps.mkdir()
+    (dumps / "real.zip").write_bytes(b"z")
+    (dumps / "link.zip").symlink_to(outside)
+    assert [r["name"] for r in mod._dump_files_info(dumps)] == ["real.zip"]
+
+
 def test_dump_files_info_missing_dir(tmp_path):
     assert mod._dump_files_info(tmp_path / "nope") == []
 

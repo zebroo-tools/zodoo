@@ -287,7 +287,7 @@ newest 5 by default; `-n 0` shows all.
 
 `--json` prints the same list machine-readable, one object per file:
 `name`, `path` (absolute), `size` (bytes), `mtime` (ISO 8601) and
-`age_seconds`. Only regular files are listed, folders are skipped.
+`age_seconds`. Only regular files are listed; folders and symlinks are skipped.
 
 ```bash
 odoo backup show-dumps                # table, newest 5
