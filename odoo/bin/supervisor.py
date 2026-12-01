@@ -599,6 +599,9 @@ class Supervisor:
         # once it is out of self.roles and gets stopped by retire.
         old.want_running = False
         new.want_running = True
+        # From now on it is the active web role: a later respawn (crash,
+        # `odoo update`) must gate the proxy like any web start.
+        new.spec["env"].pop("ZODOO_WEB_STANDBY", None)
         self.roles["web"] = new
         self.standby = None
         self.retiring = old

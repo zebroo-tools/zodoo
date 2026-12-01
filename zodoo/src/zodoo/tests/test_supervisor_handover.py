@@ -119,6 +119,7 @@ class TestHandover:
         new = supervisor.roles["web"]
         assert new is not old
         assert new.slot == "b"
+        assert "ZODOO_WEB_STANDBY" not in new.spec["env"]
         assert _offset(supervisor) == 100
         assert old.events == ["stop"]
         assert old.want_running is False
