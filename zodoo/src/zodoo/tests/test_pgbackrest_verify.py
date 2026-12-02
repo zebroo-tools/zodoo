@@ -1997,6 +1997,59 @@ def test_the_protocol_timeout_can_be_set_per_area(monkeypatch, tmp_path):
     assert f"protocol-timeout={5 * STUNDE}" in confs[1]
 
 
+def _confs_of_runs(monkeypatch, tmp_path, bench, *stanzas):
+    """Run repo-verify for each area and return the pgbackrest.conf texts."""
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    confs = []
+
+    def docker(*args, **kw):
+        for i, a in enumerate(args):
+            if a == "-v" and args[i + 1].split(":")[1] == "/etc/pgbackrest":
+                ordner = args[i + 1].split(":")[0]
+                with open(f"{ordner}/pgbackrest.conf") as fh:
+                    confs.append(fh.read())
+        return mock.Mock(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(lp, "_docker", docker)
+    bench = dict(bench, cert_dir=str(cert))
+    ergebnisse = [lp.run_repo_verify_bench(bench, s) for s in stanzas]
+    return confs, ergebnisse
+
+
+def test_process_max_defaults_to_four():
+    text = lp.bench_conf_text(BENCH, "kunde-a")
+    assert f"process-max={lp.BENCH_PROCESS_MAX}" in text
+    assert lp.BENCH_PROCESS_MAX == 4
+
+
+def test_process_max_can_be_set_globally_and_per_area(monkeypatch, tmp_path):
+    """Behind a slow link more parallel requests make verify faster."""
+    bench = dict(
+        BENCH,
+        process_max=8,
+        stanzas={"gross": {"process_max": 16}},
+    )
+    confs, _ = _confs_of_runs(monkeypatch, tmp_path, bench, "kunde-a", "gross")
+    assert len(confs) == 2
+    assert "process-max=8" in confs[0]
+    assert "process-max=16" in confs[1]
+    assert "process-max=4" not in "".join(confs)
+
+
+@pytest.mark.parametrize("wert", ["16", 0, 1000, -1, True, None, 1.5])
+def test_an_invalid_process_max_is_a_config_error(monkeypatch, tmp_path, wert):
+    """Fails before docker runs, not as a start error of pgBackRest."""
+    bench = dict(BENCH, stanzas={"gross": {"process_max": wert}})
+    confs, (erg,) = _confs_of_runs(monkeypatch, tmp_path, bench, "gross")
+    assert confs == []
+    assert erg["result"] == "failed"
+    assert "process_max" in erg["error"]
+
+
 @pytest.mark.parametrize("wert", ["7200", 1800, 600, 0, True, None, 1.5])
 def test_an_invalid_protocol_timeout_is_a_config_error(
     monkeypatch, tmp_path, wert

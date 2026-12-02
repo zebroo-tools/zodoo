@@ -549,6 +549,17 @@ can differ between the primary and the secondary store. Keep it above
 whole seconds greater than zero, like `restore_timeout`; anything else fails
 the area with "repo_verify_timeout … ungueltig" before anything is read.
 
+The bench runs pgBackRest with 4 parallel processes (`process-max=4`), for
+`repo-verify` as well as for the restore probe. Behind a link with high latency
+(a NAS behind a VPN, for example) that number, not the bandwidth, decides how
+long a run takes: every file is a request, and only 4 are in flight. On such a
+store one backup set took 499 s with 4 processes and 164 s with 16, reading the
+same 440 MB. Set `process_max` globally in the bench config or per area in
+`stanzas`. It must be a whole number from 1 to 999; anything else fails the area
+with "process_max … ungueltig" before pgBackRest starts. More processes mean
+more connections and more memory on the bench, so raise it only for stores
+where the latency is the limit.
+
 When the limit runs out, the pgBackRest container is stopped, not only the
 `docker` client that started it. Every container of a `repo-verify` run has a
 fixed name, `repo-verify-<area>-<run id>-<n>`; on a timeout (or Ctrl-C) it gets
