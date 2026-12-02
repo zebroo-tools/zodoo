@@ -748,13 +748,64 @@ example.
 Fast database snapshots using filesystem-level copy-on-write:
 
 ```bash
-odoo snapshots create <name>   # create snapshot
-odoo snapshots restore <name>  # restore snapshot
-odoo snapshots list            # list snapshots
-odoo snapshots delete <name>   # delete snapshot
+odoo snapshot save [<name>]     # create snapshot (name defaults to a timestamp)
+odoo snapshot save <name> --stop  # zfs: stop postgres for the snapshot (old way)
+odoo snapshot restore [<name>]  # jump back to a snapshot (asks if no name)
+odoo snapshot list              # list snapshots
+odoo snapshot remove [<name>]   # delete snapshot
+odoo snapshot clear             # delete all snapshots
 ```
 
-Requires btrfs or zfs filesystem for the postgres data volume.
+Requires btrfs or zfs filesystem for `/var/lib/docker`. Without it zodoo
+falls back to dump based snapshots of the postgres container.
+
+### zfs: online snapshots of database and filestore
+
+On zfs `odoo snapshot save` does **not** stop postgres:
+
+1. `CHECKPOINT` in the running postgres container (keeps the WAL to replay
+   on restore short),
+2. one `zfs snapshot` over the postgres dataset and the filestore dataset of
+   the database. zfs takes all names of one call atomically, so database and
+   attachments belong to the same moment.
+
+The snapshot is crash consistent - like a power cut, which postgres recovers
+from on start. Open connections and running requests are not interrupted.
+`--stop` stops postgres for the snapshot as before; btrfs and the dump based
+backends always stop it.
+
+**First save:** the postgres volume and the filestore directory
+(`$ODOO_FILES/filestore/<dbname>`) become zfs datasets of their own. The data
+is moved, so the services that use them (postgres, pgbackrest, odoo, …) are
+stopped once for it. Later saves run online.
+
+The filestore is left out of the snapshot (with a hint) when
+
+- `filestore/<dbname>` is a symlink to the shared pool `_common`, or
+  `ODOO_FILES_COMMON=1` (hardlink pool): the pool belongs to all instances
+  of the host and only grows; a rollback would hit the others,
+- the directory does not exist or is not on zfs.
+
+The snapshot then covers the database only. Postgres and filestore in
+different pools get one `zfs snapshot` per pool, which is not atomic across
+both - zodoo warns about it.
+
+### zfs: restore
+
+`odoo snapshot restore <name>` jumps back in seconds:
+
+1. immediate stop (`stop -t 0`) of postgres and every running service that
+   mounts the postgres volume or the filestore,
+2. the current datasets are renamed to `<dataset>.<n>` (their snapshots stay
+   usable), clones of the snapshot take over name and mountpoint,
+3. start; postgres runs crash recovery.
+
+**With pgBackRest** (`RUN_PGBACKREST=1`) the rolled back cluster would push
+WAL names that are already in the archive with other content. Before the
+first start zodoo therefore writes `recovery.signal`, a `restore_command`
+that fetches only `*.history` files and `recovery_target_action = 'promote'`.
+Postgres promotes to a new timeline; zodoo then removes these settings again
+and runs `pgbackrest check`. Without pgBackRest there is no timeline step.
 
 On zfs the dataset is created with `xattr=sa acltype=posixacl`. The linux
 default `xattr=on` stores every extended attribute as a hidden directory with
