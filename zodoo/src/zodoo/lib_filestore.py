@@ -276,6 +276,12 @@ def failed_path(db_dir, marker):
     return db_dir.parent / f".{db_dir.name}.{FAILED_TAG}{marker}"
 
 
+def find_mark(db_dir, marker):
+    """The mark for ``marker`` if it exists, else None."""
+    mark = mark_path(db_dir, marker)
+    return mark if mark.is_dir() else None
+
+
 def create_mark(db_dir, marker):
     """Hardlink-copy ``db_dir`` to its mark for ``marker``; return the mark.
 
@@ -313,8 +319,8 @@ def restore_mark(db_dir, marker):
     have been, if there was none). Odoo must not be running: for the length of
     one rename there is no filestore at all.
     """
-    mark = mark_path(db_dir, marker)
-    if not mark.is_dir():
+    mark = find_mark(db_dir, marker)
+    if mark is None:
         return None
     failed = failed_path(db_dir, marker)
     if failed.exists() or failed.is_symlink():
@@ -405,6 +411,11 @@ def filestore():
 )
 @pass_config
 def dedup(config):
+    dedup_databases(config)
+
+
+def dedup_databases(config):
+    """Pool every database directory under the filestore into _common."""
     files_dir = _filestore_dir(config)
     if not files_dir or not files_dir.exists():
         click.secho(f"No filestore at {files_dir}", fg="red")
