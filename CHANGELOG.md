@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.21.1
+
+- **Fix**: odoo init: Die Projektvorlagen tragen alle Ordner aus gimera.yml in addons_paths ein (z. B. addons_OCA/queue, addons_tools/anonymize, addons_tools/cleardb). Bisher fehlten sie oder standen mit falschem Pfad drin, sodass queue_job beim ersten Start nicht gefunden wurde. Prüfen: `odoo init` mit 19.0, im MANIFEST steht addons_OCA/queue unter addons_paths.
+- **Docs**: Update-Guard-Filestore-Marke (seit 12.21.0) genauer beschrieben: Voraussetzung `PGBR_GUARD_UPDATE=1`, erwartete Ausgaben (`Filestore mark set: …`, grün `Filestore rewound to …`, `Removed filestore mark …`) und die Fälle ohne Marke (Standard-Image, Symlink-Filestore, keine Hardlinks: gelbe Warnung beim Update, rot `FILESTORE NOT REWOUND` beim Rollback, nur die DB springt zurück). Doku zu `odoo filestore dedup` nennt, dass versteckte Verzeichnisse (die Marken) übersprungen werden. Intern: Suche nach der Marke an einer Stelle gebündelt, Tests weniger an Interna gekoppelt.
+- **Fix**: pgbackrest repo-verify/verify --bench-config: Ergebnisdatei je Bereich sofort nach dessen Ende schreiben statt nach dem letzten Bereich
+
+
 ## 12.21.0
 
 - **Feature**: Update-Guard: Ein Rollback per `odoo pgbackrest restore --target-name <marker>` setzt jetzt auch den Filestore auf den Stand vor dem Update zurück (Hardlink-Marke).

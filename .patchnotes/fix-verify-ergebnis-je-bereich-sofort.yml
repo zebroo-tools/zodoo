@@ -1,3 +1,0 @@
-type: fix
-description: "pgbackrest repo-verify/verify --bench-config: Ergebnisdatei je Bereich sofort nach dessen Ende schreiben statt nach dem letzten Bereich"
-breaking: false

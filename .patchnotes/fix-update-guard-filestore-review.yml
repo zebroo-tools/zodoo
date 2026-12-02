@@ -1,3 +1,0 @@
-type: docs
-description: "Update-Guard-Filestore-Marke (seit 12.21.0) genauer beschrieben: Voraussetzung `PGBR_GUARD_UPDATE=1`, erwartete Ausgaben (`Filestore mark set: …`, grün `Filestore rewound to …`, `Removed filestore mark …`) und die Fälle ohne Marke (Standard-Image, Symlink-Filestore, keine Hardlinks: gelbe Warnung beim Update, rot `FILESTORE NOT REWOUND` beim Rollback, nur die DB springt zurück). Doku zu `odoo filestore dedup` nennt, dass versteckte Verzeichnisse (die Marken) übersprungen werden. Intern: Suche nach der Marke an einer Stelle gebündelt, Tests weniger an Interna gekoppelt."
-breaking: false

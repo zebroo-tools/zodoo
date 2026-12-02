@@ -1,3 +1,0 @@
-type: fix
-description: "odoo init: Die Projektvorlagen tragen alle Ordner aus gimera.yml in addons_paths ein (z. B. addons_OCA/queue, addons_tools/anonymize, addons_tools/cleardb). Bisher fehlten sie oder standen mit falschem Pfad drin, sodass queue_job beim ersten Start nicht gefunden wurde. Prüfen: `odoo init` mit 19.0, im MANIFEST steht addons_OCA/queue unter addons_paths."
-breaking: false
