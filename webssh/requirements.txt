@@ -12,5 +12,5 @@ psycopg2-binary>=2.8.3
 requests>=2.20.1
 lxml>=4.4.1
 psutil>=5.6.3
-GitPython==3.1.17
+GitPython>=3.2.1
 buttervolume>=3.7
