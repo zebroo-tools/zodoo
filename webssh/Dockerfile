@@ -27,6 +27,9 @@ RUN #___SNIPPET_APT_INSTALL___ \
     iputils-ping \
     net-tools
 
+# Pull in pending Ubuntu security fixes on top of the base image.
+#___SNIPPET_SECURITY_UPGRADE___
+
 
 
 RUN install -m 0755 -d /etc/apt/keyrings
