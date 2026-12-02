@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.22.0
+
+- **Feature**: pgbackrest repo-verify/verify --bench-config: process_max (parallele pgBackRest-Prozesse) global oder je Bereich einstellbar, Standard bleibt 4
+- **Feature**: odoo snapshot save legt auf ZFS den Stand ohne Postgres-Stopp an (CHECKPOINT, dann ein atomarer Snapshot von Datenbank und Filestore); --stop liefert das bisherige Verhalten. odoo snapshot restore springt per Sofort-Stopp, Clone und Start zurück, mit pgBackRest inklusive Timeline-Wechsel.
+- **Fix**: webssh_console-Image: GitPython von 3.1.17 auf >=3.2.1 angehoben (kritische CVEs, u. a. CVE-2022-24439), Ubuntu-Sicherheitsupdates werden beim Bau eingespielt. Prüfen: `odoo build webssh_console`, `odoo up -d`, Web-Konsole öffnen und per SSH in die Console wechseln; ein Trivy-Scan des Images zeigt bei GitPython keine Funde mehr.
+
+
 ## 12.21.1
 
 - **Fix**: odoo init: Die Projektvorlagen tragen alle Ordner aus gimera.yml in addons_paths ein (z. B. addons_OCA/queue, addons_tools/anonymize, addons_tools/cleardb). Bisher fehlten sie oder standen mit falschem Pfad drin, sodass queue_job beim ersten Start nicht gefunden wurde. Prüfen: `odoo init` mit 19.0, im MANIFEST steht addons_OCA/queue unter addons_paths.

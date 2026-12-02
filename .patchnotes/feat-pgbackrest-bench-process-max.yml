@@ -1,3 +1,0 @@
-type: feature
-description: "pgbackrest repo-verify/verify --bench-config: process_max (parallele pgBackRest-Prozesse) global oder je Bereich einstellbar, Standard bleibt 4"
-breaking: false

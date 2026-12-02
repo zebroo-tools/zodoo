@@ -1,3 +1,0 @@
-type: fix
-description: "webssh_console-Image: GitPython von 3.1.17 auf >=3.2.1 angehoben (kritische CVEs, u. a. CVE-2022-24439), Ubuntu-Sicherheitsupdates werden beim Bau eingespielt. Prüfen: `odoo build webssh_console`, `odoo up -d`, Web-Konsole öffnen und per SSH in die Console wechseln; ein Trivy-Scan des Images zeigt bei GitPython keine Funde mehr."
-breaking: false
