@@ -1013,6 +1013,13 @@ VERIFY_DB_TIMEOUT = 1800
 # that pgBackRest reports its own error before the docker client aborts.
 REPO_VERIFY_TIMEOUT = 4 * 3600
 
+# Parallel pgBackRest processes of the bench (verify, restore probe). Behind a
+# link with high latency the bench is bound by the number of requests in
+# flight, not by bandwidth: in December 2026 one backup set on a NAS behind a
+# VPN took 499 s with 4 processes and 164 s with 16, reading the same 440 MB.
+# Overridable globally or per area on the bench ("process_max").
+BENCH_PROCESS_MAX = 4
+
 # Ab wann ein fremdes verify_*-Volume als liegengeblieben gilt. Juenger kann es
 # die Probe sein, die gerade daneben laeuft (der Pruefstand faehrt zwei
 # gleichzeitig; Budget 4 h plus Restore-Zeitlimit).
@@ -1872,6 +1879,26 @@ def _protocol_timeout(bench, stanza):
     return wert
 
 
+def _process_max(bench, stanza):
+    """process-max for the bench's pgbackrest.conf, checked.
+
+    pgBackRest accepts 1 to 999. An invalid value fails as a config error
+    before anything runs, not as a start error inside the container.
+    """
+    wert = bench.get("process_max", BENCH_PROCESS_MAX)
+    # bool is an int in Python - `true` would otherwise mean one process.
+    if (
+        isinstance(wert, bool)
+        or not isinstance(wert, int)
+        or not 1 <= wert <= 999
+    ):
+        raise VerifyFailed(
+            f"process_max fuer {stanza} ungueltig: {wert!r} "
+            "(erwartet: ganze Zahl von 1 bis 999)"
+        )
+    return wert
+
+
 def bench_conf_text(bench, stanza):
     """Die pgbackrest.conf, mit der der Pruefstand liest.
 
@@ -1929,7 +1956,7 @@ def bench_conf_text(bench, stanza):
     zeilen += [
         "log-level-console=info",
         "log-level-file=off",
-        "process-max=4",
+        f"process-max={_process_max(bench, stanza)}",
         f"protocol-timeout={_protocol_timeout(bench, stanza)}",
         "",
         f"[{stanza}]",
