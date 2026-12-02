@@ -2707,6 +2707,29 @@ def run_repo_verify_bench(bench, stanza):
     return ergebnis
 
 
+def _write_proof_file(report_to, ergebnis, infix):
+    """Write the proof file of ONE area into ``report_to``.
+
+    Called right after the area ends, not after the last one: the monitoring
+    reads these files, and a run over several areas takes hours. Written
+    later, a failed area would be reported only when all areas behind it have
+    finished.
+
+    The store is part of the NAME, not only of the content: the directory
+    collects the proofs of several stores, and whoever looks there should see
+    what is missing without opening a file.
+    """
+    ziel = Path(report_to)
+    ziel.mkdir(parents=True, exist_ok=True)
+    stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    datei = ziel / (
+        f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
+        f"-{infix}{stempel}.json"
+    )
+    datei.write_text(json.dumps(ergebnis, indent=1, sort_keys=True) + "\n")
+    click.secho(f"geschrieben: {datei}", fg="green")
+
+
 @pgbackrest.command(
     name="verify",
     help=(
@@ -2760,27 +2783,18 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
                 "auch kein Umschlag"
             )
-        ergebnisse = [run_verify_bench(bench, b) for b in bereiche]
+        # A generator, not a list: each area is reported as soon as it ends
+        # (see _write_proof_file).
+        ergebnisse = (run_verify_bench(bench, b) for b in bereiche)
     else:
         _ensure_pgbackrest(config)
         ergebnisse = [run_verify(config, stanza)]
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            # Der Bestand gehoert in den NAMEN, nicht nur in die Datei: die
-            # Ablage sammelt die Nachweise mehrerer Bestaende im selben Ordner,
-            # und wer dort hinschaut soll ohne Aufmachen sehen, was fehlt.
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2810,7 +2824,7 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 fg="yellow",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
@@ -2854,21 +2868,15 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
             f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
             "auch kein Umschlag"
         )
-    ergebnisse = [run_repo_verify_bench(bench, b) for b in bereiche]
+    # A generator, not a list: each area is reported as soon as it ends
+    # (see _write_proof_file).
+    ergebnisse = (run_repo_verify_bench(bench, b) for b in bereiche)
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-repo-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "repo-")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2907,7 +2915,7 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                 fg="red",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
