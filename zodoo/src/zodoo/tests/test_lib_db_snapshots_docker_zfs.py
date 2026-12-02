@@ -400,3 +400,26 @@ def test_save_command_keeps_old_signature_for_other_managers():
     command(None, SimpleNamespace(snapshot_manager=manager), "s1", False)
 
     assert seen == ["s1"]
+
+
+def test_zfs_parent_lookup_runs_findmnt_as_root(monkeypatch):
+    # /var/lib/docker is 710 root on a stock Docker install: findmnt as the
+    # project user cannot stat volumes/ and the save aborted with NotZFS.
+    seen = []
+
+    def check_output(cmd, **kwargs):
+        seen.append(list(cmd))
+        return "tank/docker zfs\n"
+
+    monkeypatch.setattr(mod, "root_cmd", lambda *cmd: ["SUDO"] + list(cmd))
+    monkeypatch.setattr(mod.subprocess, "check_output", check_output)
+    assert mod._get_zfs_pool_or_zfs_parent("/var/lib/docker/volumes") == "tank/docker"
+    assert seen[0][:2] == ["SUDO", "findmnt"]
+
+
+@pytest.mark.parametrize("output", ["", "/dev/sda2 ext4\n"])
+def test_zfs_parent_lookup_raises_not_zfs_off_zfs(monkeypatch, output):
+    monkeypatch.setattr(mod, "root_cmd", lambda *cmd: list(cmd))
+    monkeypatch.setattr(mod.subprocess, "check_output", lambda cmd, **kw: output)
+    with pytest.raises(mod.NotZFS):
+        mod._get_zfs_pool_or_zfs_parent("/var/lib/docker/volumes")

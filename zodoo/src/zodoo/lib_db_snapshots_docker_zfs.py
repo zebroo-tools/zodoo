@@ -111,17 +111,23 @@ def _get_zfs_mountpoint(zfs_dataset):
 
 
 def _get_zfs_pool_or_zfs_parent(path):
+    """The dataset that holds ``path``; NotZFS if it is not on ZFS.
+
+    Runs findmnt via root_cmd: /var/lib/docker is mode 710 root on a stock
+    Docker install, so a normal project user cannot stat volumes/ below it.
+    """
     try:
-        findmnt = subprocess.check_output(
-            ["findmnt", "--target", path, "--output", "SOURCE"],
+        out = subprocess.check_output(
+            root_cmd(
+                "findmnt", "--noheadings", "--target", path, "--output", "SOURCE,FSTYPE"
+            ),
             encoding="utf8",
-        ).splitlines()
+        ).split()
     except subprocess.CalledProcessError:
         raise NotZFS(f"No zfs pool found for {path}", path)
-    if not findmnt:
+    if len(out) < 2 or out[1] != "zfs":
         raise NotZFS(f"No zfs pool found for {path}", path)
-    zfspool = findmnt[1].strip()
-    return zfspool
+    return out[0]
 
 
 def _get_zfs_path(config):
@@ -139,13 +145,6 @@ def _get_zfs_path(config):
         PATH = docker_volume_path()
         postgresname = __get_postgres_volume_name(config)
         zfspool = _get_zfs_pool_or_zfs_parent(PATH)
-
-        fstype = subprocess.check_output(
-            ["findmnt", "--target", PATH, "--output", "FSTYPE"],
-            encoding="utf8",
-        ).splitlines()
-        if fstype[1].strip() != "zfs":
-            abort(f"No zfs pool found for {PATH}")
 
         CACHE_ZFS_PATH = str(Path(zfspool) / postgresname)
     return CACHE_ZFS_PATH
