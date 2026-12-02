@@ -11,6 +11,7 @@ offensichtliche:
 """
 
 import json
+import re
 from unittest import mock
 
 import pytest
@@ -2601,3 +2602,80 @@ def test_each_run_gets_its_own_container_names(monkeypatch):
     lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
     erster, zweiter = _run_names(aufrufe)
     assert erster != zweiter
+
+
+# --------------------------------------------------------------------------- #
+# Proof file per area, written as soon as the area ends                        #
+# --------------------------------------------------------------------------- #
+#
+# Without --stanza both bench commands check the areas one after the other. The
+# monitoring reads the proof files; if they appear only after the last area, a
+# failed area is reported hours late.
+
+
+def _two_area_run(tmp_path, monkeypatch, runner_name, command, suffix):
+    from click.testing import CliRunner
+
+    ziel = tmp_path / "ergebnisse"
+    beim_start = {}
+
+    def lauf(bench, stanza):
+        beim_start[stanza] = sorted(p.name for p in ziel.glob("*.json"))
+        return {
+            "area": stanza,
+            "store": "erstbestand",
+            "result": "failed" if stanza == "a-kaputt" else "passed",
+            "error": "Zeitlimit 10s erreicht",
+            "backup": "b",
+            "rows": 1,
+            "table": "t",
+            "seconds": 1,
+        }
+
+    monkeypatch.setattr(lp, runner_name, lauf)
+    conf = tmp_path / "bench.json"
+    conf.write_text(json.dumps({"stanzas": {"a-kaputt": {}, "b-heil": {}}}))
+    result = CliRunner().invoke(
+        command,
+        ["--bench-config", str(conf), "--report-to", str(ziel)],
+        obj=FakeConfig(),
+    )
+    return result, ziel, beim_start, suffix
+
+
+@pytest.mark.parametrize(
+    "runner_name, command_name, suffix",
+    [
+        ("run_repo_verify_bench", "pgbackrest_repo_verify", "-repo-"),
+        ("run_verify_bench", "pgbackrest_verify", "-"),
+    ],
+)
+def test_the_proof_file_is_written_before_the_next_area_starts(
+    tmp_path, monkeypatch, runner_name, command_name, suffix
+):
+    result, ziel, beim_start, suffix = _two_area_run(
+        tmp_path, monkeypatch, runner_name, getattr(lp, command_name), suffix
+    )
+
+    # The failed first area is on disk before the second area begins.
+    assert beim_start["a-kaputt"] == []
+    assert len(beim_start["b-heil"]) == 1, beim_start
+    assert beim_start["b-heil"][0].startswith("a-kaputt-erstbestand" + suffix)
+
+    # File name, content and exit code stay as before.
+    namen = sorted(p.name for p in ziel.glob("*.json"))
+    assert len(namen) == 2, namen
+    assert all(
+        re.fullmatch(
+            rf"(a-kaputt|b-heil)-erstbestand{re.escape(suffix)}"
+            r"\d{8}T\d{6}Z\.json",
+            n,
+        )
+        for n in namen
+    ), namen
+    inhalt = json.loads((ziel / namen[0]).read_text())
+    assert inhalt["area"] == "a-kaputt"
+    assert inhalt["result"] == "failed"
+    assert result.exit_code == 1, result.output
+    # The console line of the first area comes before that of the second.
+    assert result.output.index("a-kaputt") < result.output.index("b-heil")

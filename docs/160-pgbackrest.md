@@ -559,10 +559,12 @@ proof file carries `cleanup_error` with docker's reason, which the backup
 metrics alarm on. Before this, a timed-out container kept reading — and kept
 its memory — for more than an hour after the area had been given up.
 
-Without `--stanza`, `repo-verify` checks the areas one after the other and
-writes the proof files only after the **last** area. A proof file therefore
-can appear long after its area ended; `checked_at` and `seconds` in the file
-tell when the area itself ran.
+Without `--stanza`, `repo-verify` checks the areas one after the other. The
+proof file and the console line of each area are written as soon as that area
+ends, before the next area starts — the same applies to `verify
+--bench-config`. A failed or timed-out area therefore reaches the monitoring
+right away, not only when all areas behind it have finished. `checked_at` and
+`seconds` in the file tell when the area itself ran.
 
 #### Incremental `repo-verify` for stores that only grow
 
