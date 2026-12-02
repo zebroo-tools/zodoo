@@ -246,6 +246,16 @@ def test_rollback_dataset_keeps_old_dataset_and_clones(calls, monkeypatch):
     assert commands.index(["zfs", "rename", PG, f"{PG}.0"]) < len(commands) - 1
 
 
+def test_rollback_dataset_follows_snapshot_into_renamed_dataset(calls, monkeypatch):
+    # zfs rename moves the snapshots along: PG@s1 is PG.0@s1 afterwards.
+    monkeypatch.setattr(mod, "__is_zfs_fs", lambda path: str(path) == PG)
+
+    mod._rollback_dataset(PG, Path("/pg"), f"{PG}@s1")
+
+    commands = [c[1] for c in calls if c[0] == "sh"]
+    assert commands[-1] == ["zfs", "clone", "-o", "mountpoint=/pg", f"{PG}.0@s1", PG]
+
+
 def test_recovery_settings_replace_old_entries():
     old = (
         "shared_buffers = '1GB'\n"

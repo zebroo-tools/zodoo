@@ -686,6 +686,9 @@ def _rollback_dataset(dataset, mountpoint, snapshot):
         # prevent renamed dataset from claiming the same mountpoint
         subprocess.check_call(root_cmd(zfs, "set", "canmount=noauto", renamed))
         _zfs_unmount(renamed)
+        # zfs rename takes the snapshots of the dataset along.
+        if snapshot.startswith(f"{dataset}@"):
+            snapshot = f"{renamed}@{snapshot.split('@', 1)[1]}"
     cmd = root_cmd(
         zfs, "clone", "-o", f"mountpoint={mountpoint}", snapshot, dataset
     )
