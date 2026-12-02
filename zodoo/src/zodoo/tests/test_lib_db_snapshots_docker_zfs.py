@@ -423,3 +423,35 @@ def test_zfs_parent_lookup_raises_not_zfs_off_zfs(monkeypatch, output):
     monkeypatch.setattr(mod.subprocess, "check_output", lambda cmd, **kw: output)
     with pytest.raises(mod.NotZFS):
         mod._get_zfs_pool_or_zfs_parent("/var/lib/docker/volumes")
+
+
+def test_failed_first_save_starts_the_stopped_services_again(
+    calls, existing_datasets, monkeypatch
+):
+    monkeypatch.setattr(mod, "__is_zfs_fs", lambda path: str(path) == FS)
+    monkeypatch.setattr(mod, "_postgres_services", lambda config: ["postgres"])
+
+    def fail(config):
+        raise PermissionError("/var/lib/docker/volumes/x")
+
+    monkeypatch.setattr(mod, "_turn_into_subvolume", fail)
+
+    with pytest.raises(PermissionError):
+        mod.make_snapshot(None, _config(), "s1")
+
+    assert calls[0] == ("dc", ["stop", "postgres"])
+    assert calls[-1] == ("dc", ["up", "-d", "postgres"])
+    assert not [c for c in calls if _is_snapshot(c)]
+
+
+def test_path_exists_checks_as_root(monkeypatch):
+    seen = []
+
+    def call(cmd, **kwargs):
+        seen.append(list(cmd))
+        return 0
+
+    monkeypatch.setattr(mod, "root_cmd", lambda *cmd: ["SUDO"] + [str(x) for x in cmd])
+    monkeypatch.setattr(mod.subprocess, "call", call)
+    assert mod._path_exists("/var/lib/docker/volumes/x")
+    assert seen == [["SUDO", "test", "-e", "/var/lib/docker/volumes/x"]]

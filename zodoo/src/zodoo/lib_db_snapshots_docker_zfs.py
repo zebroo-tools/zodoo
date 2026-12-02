@@ -95,6 +95,15 @@ def _is_zfs_path(path):
         return False
 
 
+def _path_exists(path):
+    """Path.exists() as root.
+
+    /var/lib/docker is mode 710 root on a stock Docker install, so a normal
+    project user gets PermissionError on anything below it.
+    """
+    return subprocess.call(root_cmd("test", "-e", path)) == 0
+
+
 def _get_path(config):
     return get_volume_fullpath(__get_postgres_volume_name(config))
 
@@ -246,9 +255,9 @@ def _turn_into_dataset(fullpath, fullpath_zfs):
         return
 
     filename = fullpath.parent / f".tmp_{uuid.uuid4().hex}"
-    if filename.exists():
+    if _path_exists(filename):
         raise Exception(f"Path {filename} should not exist.")
-    if not fullpath.exists():
+    if not _path_exists(fullpath):
         abort(f"{fullpath} does not exist.")
 
     # The directories belong to root (docker volumes) or to another user, so
@@ -301,7 +310,7 @@ def _turn_into_subvolume(config):
     if config.NAMED_ODOO_POSTGRES_VOLUME:
         abort("Not compatible with NAMED_ODOO_POSTGRES_VOLUME by now.")
     fullpath = _get_path(config)
-    if not __is_zfs_fs(_get_zfs_path(config)) and not fullpath.exists():
+    if not __is_zfs_fs(_get_zfs_path(config)) and not _path_exists(fullpath):
         abort(
             f"{fullpath} does not exist. Did you start postgres? (odoo up -d)"
         )
@@ -577,22 +586,26 @@ def make_snapshot(ctx, config, name, stop=False):
         if services:
             __dc(config, ["stop"] + services)
         stopped += services
+
+    # Bring stopped services back up even if a step fails, so a failed save
+    # does not leave the instance down.
+    try:
         for dataset, path in to_convert:
             if dataset == _get_zfs_path(config):
                 _turn_into_subvolume(config)
             else:
                 _turn_into_dataset(path, dataset)
 
-    _destroy_existing(config, datasets, name)
+        _destroy_existing(config, datasets, name)
 
-    if "postgres" not in stopped:
-        _checkpoint(config)
-    started = time.monotonic()
-    _zfs_snapshot([f"{dataset}@{name}" for dataset, _ in datasets])
-    click.secho(f"zfs snapshot done in {time.monotonic() - started:.2f}s")
-
-    if stopped:
-        __dc(config, ["up", "-d"] + stopped)
+        if "postgres" not in stopped:
+            _checkpoint(config)
+        started = time.monotonic()
+        _zfs_snapshot([f"{dataset}@{name}" for dataset, _ in datasets])
+        click.secho(f"zfs snapshot done in {time.monotonic() - started:.2f}s")
+    finally:
+        if stopped:
+            __dc(config, ["up", "-d"] + stopped)
     return name
 
 
@@ -869,7 +882,7 @@ def remove_volume(config):
         fullpath = (
             translate_poolPath_to_fullPath(Path(path).parent) / Path(path).name
         )
-        if fullpath.exists() or "@" in str(fullpath):
+        if "@" in str(fullpath) or _path_exists(fullpath):
             try:
                 subprocess.check_call(
                     root_cmd(zfs, "destroy", "-R", path),
