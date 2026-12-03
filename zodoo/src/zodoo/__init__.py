@@ -46,6 +46,7 @@ from . import lib_lang  # NOQA
 from . import lib_module  # NOQA
 from . import lib_offsite  # NOQA
 from . import lib_pgbackrest  # NOQA
+from . import lib_pgbackrest_timeline  # NOQA
 from . import lib_setup  # NOQA
 from . import lib_setup_orphans  # NOQA
 from . import lib_src  # NOQA
