@@ -480,6 +480,8 @@ odoo pgbackrest check                 # does the whole archiving path work?
 odoo pgbackrest restore               # interactive target picker
 odoo pgbackrest restore --target-time "2026-05-31 14:25:00"
 odoo pgbackrest restore --target-name pre_update_20260531120000
+odoo pgbackrest mark [NAME]           # mark the current state to jump back to
+odoo pgbackrest marks [--json]        # list those marks
 odoo pgbackrest expire                # normally unnecessary
 odoo pgbackrest switch-wal            # force a segment, e.g. to test archiving
 
@@ -862,7 +864,7 @@ filestore alone.
 
 | Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                          |
 | ---------------------------------------- | --------------------------------------------- | -------------------------------- |
-| `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update |
+| `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update (update guard markers only, see below) |
 | `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update |
 
 If the mark cannot be taken (no host-side filestore, a legacy `<db> ->
@@ -873,6 +875,52 @@ the database only and prints `FILESTORE NOT REWOUND` in red.
 This includes projects on the standard image (`ODOO_STANDARD_IMAGE=1`): their
 filestore lives in the named volume `odoo-standard-data`, which the host CLI
 cannot reach, so there the guard protects the database only.
+
+## Marks set by hand
+
+The same safety net on demand, for instance before a data import or a
+configuration change on a stage or production instance:
+
+```bash
+odoo pgbackrest mark before_import    # name optional, default mark_<timestamp>
+odoo pgbackrest marks                 # oldest first; --json for scripts
+odoo -f pgbackrest restore --target-name before_import
+```
+
+`mark` stops web, cron and queue workers for a few seconds, sets a named
+restore point (switched and checked as archived, like the update guard), takes
+a filestore mark and starts the workers again. It prints
+
+```text
+pgBackRest mark set: before_import
+```
+
+and, if the filestore could not be marked, a red `DATABASE ONLY` line — the
+same cases as above, including every project on the standard image.
+
+Names are 1–63 characters of letters, digits, `_` and `-`. The prefix
+`pre_update_` belongs to the update guard and is refused. A mark needs at
+least one backup in the repository; without one there is nothing to recover
+from.
+
+The marks are recorded in `<HOST_RUN_DIR>/pgbackrest/marks.json`, together
+with the label of the newest backup at that moment. A restore to a mark starts
+from that backup — pgbackrest would otherwise pick the newest one, which for
+an older mark lies after the restore point.
+
+What to know before jumping back:
+
+- **Everything after the mark is gone**, in the database and in the filestore.
+  The replaced filestore stays as `.<db>.failed-<name>` until the next
+  successful update.
+- **Later marks are dropped.** After the restore postgres runs on a new
+  timeline; restore points set later on the old one cannot be reached any
+  more. zodoo removes them from the list and says so in yellow.
+- **The mark itself stays.** Its filestore mark is taken again after the swap,
+  so the same mark can be jumped back to a second time.
+- Marks set by hand are **not** removed by a successful update. They cost
+  directory entries only, but they keep files alive that the instance has
+  deleted since.
 
 ## Migrating from barman
 

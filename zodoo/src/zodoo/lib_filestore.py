@@ -331,17 +331,19 @@ def restore_mark(db_dir, marker):
     return failed
 
 
-def discard_marks(db_dir):
-    """Remove every mark and every swapped-out directory of ``db_dir``.
+def discard_marks(db_dir, marker_prefix=""):
+    """Remove the marks and every swapped-out directory of ``db_dir``.
 
-    Returns the removed paths. Leaves other databases and unrelated hidden
-    directories (e.g. an interrupted `unshare`) alone.
+    With ``marker_prefix`` only marks whose marker starts with it go; the
+    others are kept. Swapped-out directories always go. Returns the removed
+    paths. Leaves other databases and unrelated hidden directories (e.g. an
+    interrupted `unshare`) alone.
     """
     parent = db_dir.parent
     if not parent.is_dir():
         return []
     prefixes = (
-        f".{db_dir.name}.{MARK_TAG}",
+        f".{db_dir.name}.{MARK_TAG}{marker_prefix}",
         f".{db_dir.name}.{FAILED_TAG}",
     )
     removed = []

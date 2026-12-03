@@ -572,6 +572,14 @@ def pgbackrest_restore(
     if target_time:
         target_time = _parse_target_time(target_time)
 
+    if target_name and not backup_label:
+        mark = _find_mark(config, target_name)
+        if mark and mark.get("backup_label"):
+            # Without it pgbackrest starts from the newest backup, which for
+            # an older mark lies after the restore point - recovery would
+            # then never reach it.
+            backup_label = mark["backup_label"]
+
     _perform_restore(
         ctx,
         config,
@@ -731,7 +739,16 @@ def _perform_restore(
         # Odoo is still down here, and the database restore went through -
         # the one moment the filestore can be swapped without anybody
         # writing to it.
-        _rewind_filestore(config, target_name)
+        rewound = _rewind_filestore(config, target_name)
+        if _find_mark(config, target_name):
+            if rewound:
+                _remark_filestore(config, target_name)
+            for dropped in drop_marks_after(config, target_name):
+                click.secho(
+                    f"Mark '{dropped}' was set after '{target_name}' and can "
+                    "no longer be reached - removed.",
+                    fg="yellow",
+                )
 
     # pgbackrest writes recovery.signal and the restore_command into
     # postgresql.auto.conf itself, so unlike the barman path there is nothing
@@ -2957,24 +2974,40 @@ def guard_update_enabled(config):
     )
 
 
+# Markers the update guard sets itself. Only these are cleaned up after a good
+# update; marks set by hand (`odoo pgbackrest mark`) stay until dropped.
+UPDATE_MARK_PREFIX = "pre_update_"
+# pg_create_restore_point accepts up to 63 bytes; the name also ends up in a
+# directory name and in a shell command line, hence the narrow alphabet.
+MARK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
+def _create_restore_point(config, marker):
+    """Set a named restore point and wait until its WAL is in the archive.
+
+    Raises on any failure.
+    """
+    from .tools import _execute_sql
+
+    conn = config.get_odoo_conn()
+    _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
+    # The marker lives in a WAL record, so the segment holding it has to be
+    # completed and archived before it can be recovered to. Unlike the
+    # barman path this needs no sleep: `check` returns once the segment has
+    # actually arrived in the repository.
+    _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
+    _pgbr(config, ["check"], interactive=False)
+
+
 def create_update_safepoint(config):
     """Create a named restore point and make sure its WAL reaches the archive.
 
     Returns the marker name, or None if that could not be arranged - in which
     case the update goes ahead without a safety net rather than being blocked.
     """
-    from .tools import _execute_sql
-
-    marker = "pre_update_" + arrow.now().format("YYYYMMDDHHmmss")
+    marker = UPDATE_MARK_PREFIX + arrow.now().format("YYYYMMDDHHmmss")
     try:
-        conn = config.get_odoo_conn()
-        _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
-        # The marker lives in a WAL record, so the segment holding it has to be
-        # completed and archived before it can be recovered to. Unlike the
-        # barman path this needs no sleep: `check` returns once the segment has
-        # actually arrived in the repository.
-        _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
-        _pgbr(config, ["check"], interactive=False)
+        _create_restore_point(config, marker)
     except Exception as ex:  # noqa: BLE001
         click.secho(
             f"Could not create a pgbackrest safepoint ({ex}); continuing "
@@ -3012,7 +3045,10 @@ def create_update_filestore_mark(config, marker):
 
 
 def discard_update_filestore_marks(config):
-    """After a good update: drop marks and swapped-out filestores of this db.
+    """After a good update: drop update marks and swapped-out filestores.
+
+    Marks set by hand (`odoo pgbackrest mark`) are kept: the update did not
+    make them, and somebody still means to jump back to them.
 
     Never raises - the update has succeeded, a leftover directory must not
     turn that into a failure (or, worse, into a rollback offer).
@@ -3023,7 +3059,9 @@ def discard_update_filestore_marks(config):
     if db_dir is None:
         return
     try:
-        removed = lib_filestore.discard_marks(db_dir)
+        removed = lib_filestore.discard_marks(
+            db_dir, marker_prefix=UPDATE_MARK_PREFIX
+        )
     except Exception as ex:  # noqa: BLE001
         click.secho(
             f"Could not remove old filestore marks next to {db_dir} ({ex}); "
@@ -3106,6 +3144,205 @@ def offer_safepoint_rollback(ctx, config, marker, non_interactive):
         return
     config.force = True
     _perform_restore(ctx, config, None, None, marker)
+
+
+# --------------------------------------------------------------------------- #
+# Marks set by hand                                                            #
+#                                                                              #
+# The same safety net as the update guard, on demand: a named restore point   #
+# plus a filestore mark, so database and attachments can later be rewound     #
+# together with `odoo -f pgbackrest restore --target-name <name>`.            #
+# --------------------------------------------------------------------------- #
+
+
+def _marks_file(config):
+    """Index of the marks set by hand, or None when the project has no run
+    dir (only the case for configs built outside a project)."""
+    run_dir = getattr(config, "HOST_RUN_DIR", None)
+    if not run_dir:
+        return None
+    return Path(run_dir) / "pgbackrest" / "marks.json"
+
+
+def read_marks(config):
+    """Marks set by hand, oldest first: [{name, created, backup_label,
+    filestore}]. An unreadable file counts as no marks."""
+    path = _marks_file(config)
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    return [m for m in data if isinstance(m, dict) and m.get("name")]
+
+
+def _write_marks(config, marks):
+    path = _marks_file(config)
+    if path is None:
+        raise click.ClickException("No project run dir - cannot store marks.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(marks, indent=2))
+    tmp.rename(path)
+
+
+def _find_mark(config, name):
+    return next((m for m in read_marks(config) if m["name"] == name), None)
+
+
+def _newest_backup_label(config):
+    """Label of the newest backup in the repository, or None.
+
+    A restore to a named point has to start from a backup taken BEFORE that
+    point - pgbackrest picks the newest backup by default and only selects
+    one by itself for time targets. So the label is recorded with the mark.
+    """
+    rows = _list_backups(config)
+    return rows[0][1] if rows else None
+
+
+def create_manual_mark(config, name):
+    """Restore point + filestore mark under ``name``, with writers stopped.
+
+    Returns the recorded mark. Aborts if the restore point cannot be set; a
+    missing filestore mark only warns (the mark then rewinds the database
+    only, and says so in ``filestore``).
+    """
+    from .lib_control_with_docker import (
+        start_update_blocking_roles,
+        stop_update_blocking_roles,
+    )
+
+    _ensure_pgbackrest(config)
+    if not MARK_NAME.match(name or ""):
+        abort(
+            f"Invalid mark name '{name}': use 1-63 letters, digits, '_' or '-'."
+        )
+    if name.startswith(UPDATE_MARK_PREFIX):
+        abort(
+            f"Names starting with '{UPDATE_MARK_PREFIX}' belong to the update "
+            "guard and are removed after the next update - choose another."
+        )
+    if _find_mark(config, name):
+        abort(f"A mark named '{name}' exists already.")
+    backup_label = _newest_backup_label(config)
+    if not backup_label:
+        abort(
+            "There is no backup in the repository yet - a restore point "
+            "cannot be recovered to without one. Run `odoo pgbackrest backup` "
+            "first."
+        )
+
+    # Same order as the update guard: writers down, then the restore point,
+    # then the filestore mark. A file Odoo wrote or deleted in between would
+    # otherwise be missing from, or orphaned in, the rewound state.
+    stop_update_blocking_roles(config)
+    try:
+        try:
+            _create_restore_point(config, name)
+        except Exception as ex:  # noqa: BLE001
+            abort(f"Could not set the restore point '{name}' ({ex}).")
+        filestore = create_update_filestore_mark(config, name) is not None
+    finally:
+        start_update_blocking_roles(config)
+
+    mark = {
+        "name": name,
+        "created": arrow.utcnow().isoformat(),
+        "backup_label": backup_label,
+        "filestore": filestore,
+    }
+    _write_marks(config, read_marks(config) + [mark])
+    return mark
+
+
+def drop_marks_after(config, name):
+    """Forget every mark set after ``name`` and remove its filestore mark.
+
+    After a restore to ``name`` postgres runs on a new timeline; restore
+    points set later on the old one can no longer be reached.
+    """
+    from . import lib_filestore
+
+    marks = read_marks(config)
+    names = [m["name"] for m in marks]
+    if name not in names:
+        return []
+    keep = marks[: names.index(name) + 1]
+    dropped = marks[len(keep) :]
+    db_dir = lib_filestore.db_filestore_dir(config)
+    for mark in dropped:
+        path = db_dir and lib_filestore.find_mark(db_dir, mark["name"])
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
+    _write_marks(config, keep)
+    return [m["name"] for m in dropped]
+
+
+def _remark_filestore(config, name):
+    """Take the filestore mark for ``name`` again after it was swapped in,
+    so the same mark can be jumped back to a second time."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        lib_filestore.create_mark(db_dir, name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not renew the filestore mark for '{name}' ({ex}); a "
+            "second jump back to it rewinds the DATABASE ONLY.",
+            fg="yellow",
+        )
+        return False
+    return True
+
+
+@pgbackrest.command(
+    name="mark",
+    help=(
+        "Mark the current state: a named restore point plus a hardlink mark "
+        "of the filestore. Rewind to it later with `odoo -f pgbackrest "
+        "restore --target-name NAME`. Web, cron and queue workers stop for "
+        "the few seconds this takes."
+    ),
+)
+@click.argument("name", required=False, default=None)
+@pass_config
+def pgbackrest_mark(config, name):
+    name = name or "mark_" + arrow.now().format("YYYYMMDDHHmmss")
+    mark = create_manual_mark(config, name)
+    # zCloud greps this exact line - keep its wording.
+    click.secho(f"pgBackRest mark set: {mark['name']}", fg="green")
+    if not mark["filestore"]:
+        click.secho(
+            "This mark rewinds the DATABASE ONLY - the filestore could not be "
+            "marked (see above).",
+            fg="red",
+        )
+
+
+@pgbackrest.command(
+    name="marks",
+    help="List the marks set with `odoo pgbackrest mark`, oldest first.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable.")
+@pass_config
+def pgbackrest_marks(config, as_json):
+    marks = read_marks(config)
+    if as_json:
+        click.echo(json.dumps(marks))
+        return
+    if not marks:
+        click.echo("No marks.")
+        return
+    for mark in marks:
+        scope = (
+            "database + filestore"
+            if mark.get("filestore")
+            else "database only"
+        )
+        click.echo(f"{mark['name']}  {mark.get('created', '?')}  {scope}")
 
 
 # --------------------------------------------------------------------------- #
