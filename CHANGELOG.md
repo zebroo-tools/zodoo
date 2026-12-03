@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.24.1
+
+- **Fix**: pgbackrest repo-verify (incremental): ignore *.pgbackrest.tmp leftovers when building WAL ranges; they were reported as duplicate WAL segments
+
+
 ## 12.24.0
 
 - **Feature**: Neue Befehle `odoo pgbackrest mark` und `marks`: aktuellen Stand (Restore-Point + Filestore-Marke) markieren und später mit `odoo -f pgbackrest restore --target-name <name>` dorthin zurückspringen

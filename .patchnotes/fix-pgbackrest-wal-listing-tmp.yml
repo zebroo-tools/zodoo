@@ -1,3 +1,0 @@
-type: fix
-description: "pgbackrest repo-verify (incremental): ignore *.pgbackrest.tmp leftovers when building WAL ranges; they were reported as duplicate WAL segments"
-breaking: false
