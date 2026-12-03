@@ -22,7 +22,7 @@ volumes:
 
 services:
   grafana:
-    image: grafana/grafana:11.4.0
+    image: grafana/grafana:13.3.2
     restart: unless-stopped
     depends_on:
       - prometheus
@@ -63,7 +63,7 @@ services:
       - $ODOO_IMAGES/dashboard/grafana/dashboards:/var/lib/grafana/dashboards:ro
 
   prometheus:
-    image: prom/prometheus:v2.54.1
+    image: prom/prometheus:v3.16.0
     restart: unless-stopped
     command:
       - --config.file=/etc/prometheus/prometheus.yml
@@ -82,7 +82,7 @@ services:
       - dashboard_prometheus_data:/prometheus
 
   loki:
-    image: grafana/loki:3.3.2
+    image: grafana/loki:3.7.11
     restart: unless-stopped
     command: -config.file=/etc/loki/loki-config.yml -config.expand-env=true
     expose:
@@ -92,7 +92,7 @@ services:
       - dashboard_loki_data:/loki
 
   alloy:
-    image: grafana/alloy:v1.5.1
+    image: grafana/alloy:v1.22.0
     restart: unless-stopped
     command:
       - run
@@ -113,7 +113,7 @@ services:
       - dashboard_alloy_data:/var/lib/alloy/data
 
   node_exporter:
-    image: prom/node-exporter:v1.8.2
+    image: prom/node-exporter:v1.13.1
     restart: unless-stopped
     command:
       - --path.procfs=/host/proc
@@ -128,26 +128,40 @@ services:
       - /:/host/root:ro
 
   postgres_exporter:
-    image: quay.io/prometheuscommunity/postgres-exporter:v0.16.0
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
     restart: unless-stopped
     # Disable the exporter's legacy built-in metrics: one of them queries the
     # checkpoints_timed column which PostgreSQL 17 moved to
     # pg_stat_checkpointer, erroring every scrape and spamming both the exporter
     # and postgres logs. Everything the dashboard needs is defined explicitly in
     # postgres_exporter_queries.yml (PG17-compatible), so nothing is lost.
+    #
+    # Since v0.20 settings, stat_activity, stat_archiver, stat_replication
+    # and replication_slots are standalone collectors that
+    # --disable-default-metrics no longer covers. The dashboard uses none of
+    # them, so they stay off as before.
+    #
+    # The custom queries are passed as a flag: the env var
+    # PG_EXPORTER_EXTEND_QUERY_PATH is deprecated in v0.21 and removed in
+    # v0.22.
     command:
       - --disable-default-metrics
       - --no-collector.stat_bgwriter
+      - --no-collector.settings
+      - --no-collector.stat_activity
+      - --no-collector.stat_archiver
+      - --no-collector.stat_replication
+      - --no-collector.replication_slots
+      - --extend.query-path=/etc/postgres_exporter/queries.yml
     environment:
       DATA_SOURCE_NAME: "postgresql://${DB_USER:-odoo}:${DB_PWD:-odoo}@${DB_HOST:-postgres}:${DB_PORT:-5432}/${DBNAME:-postgres}?sslmode=disable"
-      PG_EXPORTER_EXTEND_QUERY_PATH: /etc/postgres_exporter/queries.yml
     expose:
       - 9187
     volumes:
       - $ODOO_IMAGES/dashboard/config/postgres_exporter_queries.yml:/etc/postgres_exporter/queries.yml:ro
 
   nginx_exporter:
-    image: nginx/nginx-prometheus-exporter:1.4.0
+    image: nginx/nginx-prometheus-exporter:1.5.3
     restart: unless-stopped
     command:
       - --nginx.scrape-uri=http://proxy:81/stub_status
