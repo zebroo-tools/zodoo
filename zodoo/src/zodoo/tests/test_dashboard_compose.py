@@ -27,7 +27,9 @@ def test_postgres_exporter_queries_passed_as_flag():
     assert "--extend.query-path=/etc/postgres_exporter/queries.yml" in (
         svc["command"]
     )
-    assert "PG_EXPORTER_EXTEND_QUERY_PATH" not in (svc.get("environment") or {})
+    assert "PG_EXPORTER_EXTEND_QUERY_PATH" not in (
+        svc.get("environment") or {}
+    )
 
 
 def test_postgres_exporter_keeps_standalone_collectors_off():
