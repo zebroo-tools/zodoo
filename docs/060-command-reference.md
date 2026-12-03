@@ -448,8 +448,8 @@ and therefore belongs to the instance or to the CI system after a restore.
 
 Hardlink per-database filestores into the shared `_common` pool. Skips
 directories that are still symlinks and asks you to run `unshare` first, and
-hidden directories (names starting with `.`, such as the update guard's
-filestore marks).
+hidden directories (names starting with `.`, such as the filestore marks of
+the update guard and `odoo pgbackrest mark`).
 
 ### `odoo filestore unshare [-a/--all]`
 
