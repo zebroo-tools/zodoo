@@ -1020,6 +1020,13 @@ REPO_VERIFY_TIMEOUT = 4 * 3600
 # Overridable globally or per area on the bench ("process_max").
 BENCH_PROCESS_MAX = 4
 
+# Role the restore probe connects as (psql -U). The official postgres image
+# creates "postgres"; a cluster initialised with POSTGRES_USER=<name> has only
+# that role, and the probe would fail with 'role "postgres" does not exist'
+# although the restore itself worked. Overridable per area on the bench
+# ("db_user" in stanzas).
+VERIFY_DB_USER = "postgres"
+
 # Ab wann ein fremdes verify_*-Volume als liegengeblieben gilt. Juenger kann es
 # die Probe sein, die gerade daneben laeuft (der Pruefstand faehrt zwei
 # gleichzeitig; Budget 4 h plus Restore-Zeitlimit).
@@ -1378,13 +1385,15 @@ def _verify_minimums(postgres_image, volume, mounts):
     return werte
 
 
-def _verify_query(container, frage, db="postgres", timeout=180):
+def _verify_query(
+    container, frage, db="postgres", timeout=180, user=VERIFY_DB_USER
+):
     return _docker(
         "exec",
         container,
         "psql",
         "-U",
-        "postgres",
+        user,
         "-d",
         db,
         "-tAc",
@@ -1394,7 +1403,7 @@ def _verify_query(container, frage, db="postgres", timeout=180):
     )
 
 
-def _verify_read_user_data(container):
+def _verify_read_user_data(container, user=VERIFY_DB_USER):
     """Die eigentliche Frage - und sie geht an NUTZDATEN, nicht an den Katalog.
 
     Ein Cluster, der hochfaehrt und erst beim ersten echten Lesen auf eine
@@ -1406,6 +1415,7 @@ def _verify_read_user_data(container):
         container,
         "SELECT datname FROM pg_database WHERE datallowconn "
         "AND NOT datistemplate ORDER BY pg_database_size(oid) DESC LIMIT 1",
+        user=user,
     ).stdout.strip()
     if not db:
         raise VerifyFailed(
@@ -1420,6 +1430,7 @@ def _verify_read_user_data(container):
         "AND n.nspname NOT IN ('pg_catalog','information_schema') "
         "ORDER BY c.relpages DESC LIMIT 1",
         db=db,
+        user=user,
     ).stdout.strip()
     if not tabelle:
         raise VerifyFailed(
@@ -1427,7 +1438,9 @@ def _verify_read_user_data(container):
             "zwar lesbar, aber leer"
         )
 
-    out = _verify_query(container, f"SELECT count(*) FROM {tabelle}", db=db)
+    out = _verify_query(
+        container, f"SELECT count(*) FROM {tabelle}", db=db, user=user
+    )
     if out.returncode != 0 or not out.stdout.strip().isdigit():
         raise VerifyFailed(
             f"{db}.{tabelle} laesst sich nicht lesen: "
@@ -1436,7 +1449,9 @@ def _verify_read_user_data(container):
     return {"database": db, "table": tabelle, "rows": int(out.stdout.strip())}
 
 
-def _verify_start_and_read(postgres_image, volume, mounts, container):
+def _verify_start_and_read(
+    postgres_image, volume, mounts, container, user=VERIFY_DB_USER
+):
     parameter = []
     for schluessel, wert in sorted(
         _verify_minimums(postgres_image, volume, mounts).items()
@@ -1490,8 +1505,11 @@ def _verify_start_and_read(postgres_image, volume, mounts, container):
                 "die zurueckgespielte Datenbank ist beim Start ausgestiegen:\n"
                 + protokoll()
             )
-        if _verify_query(container, "SELECT 1").stdout.strip() == "1":
-            return _verify_read_user_data(container)
+        if (
+            _verify_query(container, "SELECT 1", user=user).stdout.strip()
+            == "1"
+        ):
+            return _verify_read_user_data(container, user=user)
         time.sleep(5)
 
     raise VerifyFailed(
@@ -1768,7 +1786,13 @@ def _probe(umgebung, stanza):
             timeout=umgebung.get("restore_timeout", VERIFY_RESTORE_TIMEOUT),
         )
         ergebnis.update(
-            _verify_start_and_read(pg_image, volume, mounts, container)
+            _verify_start_and_read(
+                pg_image,
+                volume,
+                mounts,
+                container,
+                user=umgebung.get("db_user", VERIFY_DB_USER),
+            )
         )
         ergebnis["result"] = "passed"
     except VerifyFailed as ex:
@@ -1895,6 +1919,26 @@ def _process_max(bench, stanza):
         raise VerifyFailed(
             f"process_max fuer {stanza} ungueltig: {wert!r} "
             "(erwartet: ganze Zahl von 1 bis 999)"
+        )
+    return wert
+
+
+def _db_user(bench, stanza):
+    """The role the restore probe connects as, checked.
+
+    It is passed to psql as an argument, so a value starting with "-" would be
+    read as an option; whitespace or an empty string can never be a role here.
+    """
+    wert = bench.get("db_user", VERIFY_DB_USER)
+    if (
+        not isinstance(wert, str)
+        or not wert
+        or wert.startswith("-")
+        or any(c.isspace() for c in wert)
+    ):
+        raise VerifyFailed(
+            f"db_user fuer {stanza} ungueltig: {wert!r} "
+            '(erwartet: Rollenname, z. B. "postgres")'
         )
     return wert
 
@@ -2180,6 +2224,7 @@ def run_verify_bench(bench, stanza):
         umgebung["restore_timeout"] = _seconds_setting(
             eigen, "restore_timeout", VERIFY_RESTORE_TIMEOUT, stanza
         )
+        umgebung["db_user"] = _db_user(eigen, stanza)
     except VerifyFailed as ex:
         shutil.rmtree(arbeitsordner, ignore_errors=True)
         return {

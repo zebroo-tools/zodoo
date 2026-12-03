@@ -1561,7 +1561,7 @@ def _probe_ohne_docker(monkeypatch, stop):
     monkeypatch.setattr(
         lp,
         "_verify_start_and_read",
-        lambda *a: {"database": "db", "table": "t", "rows": 1},
+        lambda *a, **kw: {"database": "db", "table": "t", "rows": 1},
     )
     monkeypatch.setattr(lp, "_verify_cleanup", lambda *a: None)
     return zurueckgespielt
@@ -1691,7 +1691,7 @@ def _probe_bis_zum_restore(monkeypatch, docker):
     monkeypatch.setattr(
         lp,
         "_verify_start_and_read",
-        lambda *a: {"database": "db", "table": "t", "rows": 1},
+        lambda *a, **kw: {"database": "db", "table": "t", "rows": 1},
     )
 
 
@@ -1752,6 +1752,48 @@ def test_a_failed_volume_removal_is_reported_not_swallowed(monkeypatch):
     assert "verify_kunde_" in erg["cleanup_error"]
 
 
+def test_the_user_data_queries_use_the_given_role(monkeypatch):
+    """A cluster created with POSTGRES_USER=<name> has no role "postgres"."""
+    rollen = []
+    antworten = ["meinedb", "public.t", "3"]
+
+    def query(*a, **kw):
+        rollen.append(kw.get("user"))
+        return mock.Mock(stdout=antworten.pop(0), returncode=0)
+
+    monkeypatch.setattr(lp, "_verify_query", query)
+    lp._verify_read_user_data("c", user="forgejo")
+    assert rollen == ["forgejo"] * 3
+
+
+def test_psql_connects_as_postgres_unless_told_otherwise(monkeypatch):
+    aufrufe = []
+    monkeypatch.setattr(
+        lp, "_docker", lambda *a, **kw: aufrufe.append(a) or mock.Mock()
+    )
+    lp._verify_query("c", "SELECT 1")
+    lp._verify_query("c", "SELECT 1", user="forgejo")
+    assert aufrufe[0][aufrufe[0].index("-U") + 1] == "postgres"
+    assert aufrufe[1][aufrufe[1].index("-U") + 1] == "forgejo"
+
+
+def test_the_probe_hands_the_role_to_the_start(monkeypatch):
+    rollen = []
+    _probe_bis_zum_restore(
+        monkeypatch, lambda *a, **kw: mock.Mock(returncode=0, stdout="")
+    )
+    monkeypatch.setattr(
+        lp,
+        "_verify_start_and_read",
+        lambda *a, **kw: rollen.append(kw.get("user"))
+        or {"database": "db", "table": "t", "rows": 1},
+    )
+    monkeypatch.setattr(lp, "_verify_cleanup", lambda *a: None)
+    lp._probe(dict(UMGEBUNG), "kunde")
+    lp._probe(dict(UMGEBUNG, db_user="forgejo"), "kunde")
+    assert rollen == [lp.VERIFY_DB_USER, "forgejo"]
+
+
 def test_a_clean_cleanup_leaves_no_note(monkeypatch):
     _probe_bis_zum_restore(monkeypatch, FakeDocker())
     erg = lp._probe(dict(UMGEBUNG), "kunde")
@@ -1799,6 +1841,44 @@ def test_the_restore_timeout_can_be_set_per_area(monkeypatch, tmp_path):
 
     assert gerufen[0]["restore_timeout"] == lp.VERIFY_RESTORE_TIMEOUT
     assert gerufen[1]["restore_timeout"] == 3 * STUNDE
+
+
+def test_the_db_user_can_be_set_per_area(monkeypatch, tmp_path):
+    """Existing configs keep "postgres"; one area may name its own role."""
+    gerufen = []
+    monkeypatch.setattr(
+        lp, "_probe", lambda umgebung, stanza: gerufen.append(umgebung) or {}
+    )
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    bench = dict(
+        BENCH, cert_dir=str(cert), stanzas={"git": {"db_user": "forgejo"}}
+    )
+
+    lp.run_verify_bench(bench, "kunde-a")
+    lp.run_verify_bench(bench, "git")
+
+    assert gerufen[0]["db_user"] == "postgres"
+    assert gerufen[1]["db_user"] == "forgejo"
+
+
+@pytest.mark.parametrize("wert", ["", " ", "-c x", "a b", 5, None, True])
+def test_an_invalid_db_user_is_a_config_error(monkeypatch, tmp_path, wert):
+    gerufen = []
+    monkeypatch.setattr(lp, "_probe", lambda u, s: gerufen.append(u) or {})
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    bench = dict(BENCH, cert_dir=str(cert), stanzas={"git": {"db_user": wert}})
+    erg = lp.run_verify_bench(bench, "git")
+    assert gerufen == []
+    assert erg["result"] == "failed"
+    assert "db_user" in erg["error"]
 
 
 def _aufraeumen(docker):

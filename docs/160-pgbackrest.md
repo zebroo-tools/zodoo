@@ -560,6 +560,16 @@ with "process_max … ungueltig" before pgBackRest starts. More processes mean
 more connections and more memory on the bench, so raise it only for stores
 where the latency is the limit.
 
+The restore probe reads from the restored cluster with `psql -U postgres`. A
+cluster that was created with `POSTGRES_USER=<name>` (official postgres image)
+has only that role and no `postgres`; the restore then works, but the probe
+fails with `role "postgres" does not exist` and "antwortet nach 300s nicht".
+For such an area set `db_user` in `stanzas`, e.g.
+`"stanzas": {"git": {"db_user": "gitea"}}`. Without it the probe stays with
+`postgres`. The value must be a non-empty role name without whitespace and not
+starting with `-`; anything else fails the area with "db_user … ungueltig"
+before anything is restored.
+
 When the limit runs out, the pgBackRest container is stopped, not only the
 `docker` client that started it. Every container of a `repo-verify` run has a
 fixed name, `repo-verify-<area>-<run id>-<n>`; on a timeout (or Ctrl-C) it gets
