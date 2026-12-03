@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.23.0
+
+- **Feature**: pgbackrest verify --bench-config: Rolle der Rückspielprobe (db_user) je Bereich einstellbar, Standard bleibt postgres
+
+
 ## 12.22.0
 
 - **Feature**: pgbackrest repo-verify/verify --bench-config: process_max (parallele pgBackRest-Prozesse) global oder je Bereich einstellbar, Standard bleibt 4

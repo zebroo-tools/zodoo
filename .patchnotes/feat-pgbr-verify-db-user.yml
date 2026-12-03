@@ -1,3 +1,0 @@
-type: feature
-description: "pgbackrest verify --bench-config: Rolle der Rückspielprobe (db_user) je Bereich einstellbar, Standard bleibt postgres"
-breaking: false
