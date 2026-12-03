@@ -1,5 +1,11 @@
 # Changelog
 
+## 12.24.0
+
+- **Feature**: Neue Befehle `odoo pgbackrest mark` und `marks`: aktuellen Stand (Restore-Point + Filestore-Marke) markieren und später mit `odoo -f pgbackrest restore --target-name <name>` dorthin zurückspringen
+- **Fix**: Monitoring-Stack (Dashboard) auf aktuelle Versionen gehoben: Grafana 13.3, Prometheus 3.16, Loki 3.7, Alloy 1.22, Exporter und cadvisor 0.61 (jetzt von ghcr.io); schließt die bekannten kritischen CVEs der alten Images.
+
+
 ## 12.23.0
 
 - **Feature**: pgbackrest verify --bench-config: Rolle der Rückspielprobe (db_user) je Bereich einstellbar, Standard bleibt postgres

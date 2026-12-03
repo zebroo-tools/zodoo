@@ -1,3 +1,0 @@
-type: feature
-description: "Neue Befehle `odoo pgbackrest mark` und `marks`: aktuellen Stand (Restore-Point + Filestore-Marke) markieren und später mit `odoo -f pgbackrest restore --target-name <name>` dorthin zurückspringen"
-breaking: false
