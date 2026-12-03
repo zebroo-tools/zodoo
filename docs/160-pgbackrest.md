@@ -601,8 +601,10 @@ Then each run:
    with the open sets listed, and the next run continues where it stopped,
 4. lists the WAL archive (`pgbackrest repo-ls`) and builds the WAL ranges from
    the file names, by the same rules as `verify` (a new timeline starts a new
-   range, a segment stored twice is a defect and counts as missing). So
-   `wal_gaps` and `wal_gaps_after_backup` keep their meaning.
+   range, a segment stored twice is a defect and counts as missing). Only
+   finished WAL files count: a `*.pgbackrest.tmp` left behind by an
+   interrupted upload is ignored, as `verify` does. So `wal_gaps` and
+   `wal_gaps_after_backup` keep their meaning.
 
 The result carries `mode`, `sets_verified`, `sets_failed`, `sets_open` and
 `sets_total` in addition. One state file can hold all areas and stores; sets

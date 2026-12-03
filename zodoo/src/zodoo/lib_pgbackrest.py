@@ -2376,8 +2376,13 @@ REPO_VERIFY_MODES = ("full", "incremental")
 # ("wal_segment_size" in bytes) for clusters initialised with another size.
 WAL_SEGMENT_SIZE = 16 * 1024 * 1024
 
+# A finished WAL file: <segment>-<sha1>[.<compression>]. Anchored at the end
+# like pgBackRest's own WAL_SEGMENT_FILE_REGEXP, so leftovers such as
+# "<segment>-<sha1>.zst.pgbackrest.tmp" from an interrupted upload are ignored
+# instead of being counted as a second copy of the segment.
 _WAL_FILE_RE = re.compile(
-    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})-"
+    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})"
+    r"-[0-9a-f]{40}(\.(gz|bz2|lz4|zst|xz))?$"
 )
 
 

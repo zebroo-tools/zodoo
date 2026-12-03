@@ -2505,6 +2505,25 @@ def test_a_duplicate_segment_is_a_defect_and_a_gap():
     assert "doppeltes WAL-Segment 000000010000000000000004" in meldungen[0]
 
 
+def test_an_interrupted_upload_leftover_is_not_a_duplicate():
+    """A `.pgbackrest.tmp` beside the real file is ignored, like pgBackRest.
+
+    An upload that breaks off leaves the temp object behind; on a store with
+    object lock it cannot be removed, so it stays next to the finished file.
+    """
+    liste = json.loads(CHAIN)
+    liste[
+        "17-1/0000000100000000/000000010000000000000004-"
+        + "a" * 40
+        + ".gz.pgbackrest.tmp"
+    ] = {"type": "file"}
+    bereiche, meldungen = lp._wal_ranges_from_listing(
+        liste, lp.WAL_SEGMENT_SIZE
+    )
+    assert meldungen == []
+    assert len(bereiche) == 1
+
+
 def test_a_duplicate_segment_fails_the_run(monkeypatch, tmp_path):
     liste = json.loads(CHAIN)
     liste["17-1/0000000100000000/000000010000000000000004-" + "b" * 40] = {
