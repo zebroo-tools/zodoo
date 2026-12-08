@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.25.1
+
+- **Fix**: proxy: cronjobs/queuejobs/update roles no longer inherit the proxy_config labels of the odoo service - with DEVMODE=0 nginx failed with duplicate location "/"
+
+
 ## 12.25.0
 
 - **Fix**: ci: inject only pytest-cov into the zodoo venv in the bake workflow - pipx 1.8 refuses a second pytest injection
