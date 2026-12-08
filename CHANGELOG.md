@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.25.0
+
+- **Fix**: ci: inject only pytest-cov into the zodoo venv in the bake workflow - pipx 1.8 refuses a second pytest injection
+- **Fix**: ci: inject only pytest-cov into the zodoo venv in the release workflow - pipx 1.8 refuses a second pytest injection and the release stayed red
+- **Feature**: pgbackrest: set repo1-bundle on the machine that writes a backup (pushed repo host mode) - 453.725 objects became 582, the full took 124 s instead of 19 min
+
+
 ## 12.24.1
 
 - **Fix**: pgbackrest repo-verify (incremental): ignore *.pgbackrest.tmp leftovers when building WAL ranges; they were reported as duplicate WAL segments

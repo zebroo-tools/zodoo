@@ -1,3 +1,0 @@
-type: feature
-description: "pgbackrest: set repo1-bundle on the machine that writes a backup (pushed repo host mode) - 453.725 objects became 582, the full took 124 s instead of 19 min"
-breaking: false
