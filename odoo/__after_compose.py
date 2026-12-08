@@ -1280,6 +1280,11 @@ def _ensure_legacy_role(
     svc.pop("hostname", None)
     svc["restart"] = restart
     svc.setdefault("labels", {})
+    # Drop proxy routing labels inherited from the web service; otherwise the
+    # proxy generates a second ``location /`` per role and nginx refuses to
+    # start.
+    for key in [k for k in svc["labels"] if k.startswith("proxy_config")]:
+        del svc["labels"][key]
     svc["labels"].update({"compose.merge": "odoo_base"})
     if labels:
         svc["labels"].update(labels)
