@@ -74,6 +74,43 @@ def test_the_pusher_never_gets_a_repo_path():
 
 
 # --------------------------------------------------------------------------- #
+# Buendeln: wer schreibt, buendelt                                          #
+# --------------------------------------------------------------------------- #
+#
+# Ohne Buendeln ist jede Datei einer Sicherung ein eigenes Objekt. Am 07.12.2026
+# dauerte ein Full mit vielen kleinen Dateien (453.725 Dateien, Median 80 Byte)
+# so 19 Minuten; gebuendelt waren es 582 Objekte und 124 Sekunden. Die
+# Spiegelung kopiert Objekte und profitiert mit.
+
+
+def test_the_pusher_gets_bundling():
+    """Wer selbst schreibt, buendelt auch - sonst 453.725 Objekte statt 582."""
+    m = _modul()
+    text = m._repo_section(dict(BASIS, PGBR_BACKUP_FROM="here"))
+    assert "repo1-bundle=y" in text
+
+
+def test_bundling_can_be_switched_off():
+    """Leer heisst Vorgabe; ein ausdrueckliches n bleibt n."""
+    m = _modul()
+    text = m._repo_section(dict(BASIS, PGBR_BACKUP_FROM="here", PGBR_BUNDLE="n"))
+    assert "repo1-bundle=n" in text
+
+
+def test_the_puller_does_not_get_bundling():
+    """Schreibt der Repo-Host, entscheidet seine Konfiguration."""
+    m = _modul()
+    text = m._repo_section(dict(BASIS, PGBR_BACKUP_FROM="repo-host"))
+    assert "repo1-bundle" not in text
+
+
+def test_a_local_repository_still_gets_bundling():
+    m = _modul()
+    text = m._repo_section({"PGBR_CIPHER_PASS": "geheim"})
+    assert "repo1-bundle=y" in text
+
+
+# --------------------------------------------------------------------------- #
 # Die Passphrase gehoert in keine Dienst-Umgebung                              #
 # --------------------------------------------------------------------------- #
 #

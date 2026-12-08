@@ -68,9 +68,16 @@ jobs:
         # can import zodoo + click + passlib + ... from the same env.
         # cd /tmp: newer pipx treats `zodoo` as a path when a ./zodoo/
         # directory exists in cwd, breaking the inject.
+        #
+        # Nur pytest-cov: pytest selbst kommt schon als Abhaengigkeit aus
+        # zodoo/src/zodoo/requirements.txt mit. Seit pipx 1.8 bricht ein
+        # zweites `pipx inject ... pytest` mit "already installed without
+        # a recorded source" ab (Exit 1) - auf Python 3.10 lief noch ein
+        # aelteres pipx, das nur warnte. Am 08.12.2026 waren deshalb
+        # 3.11-3.14 rot, waehrend 3.10 gruen war.
         working-directory: ${{ runner.temp }}
         run: |
-          pipx inject zodoo pytest pytest-cov
+          pipx inject zodoo pytest-cov
 
       - name: Run unit tests
         working-directory: zodoo/src

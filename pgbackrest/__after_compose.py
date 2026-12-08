@@ -143,6 +143,25 @@ def _retention_lines(settings):
     return lines
 
 
+def _bundle_lines(settings):
+    """repo1-bundle - emitted for every machine that WRITES.
+
+    Without bundling each file of a backup is its own object. On 07.12.2026 a
+    full backup of an instance with many small files (453,725 files, median 80
+    bytes) took 19 minutes that way; bundled it was 582 objects and 124 seconds.
+    The mirror to the second store copies objects, so it benefits as well.
+
+    What it does NOT do is speed up `verify`: that checks every file on its own
+    and reads it as a separate range request out of the bundle - measured the same
+    0.55 MB/s with 582 objects as before with 453,725. The weekly run fits
+    anyway because the incremental verify only reads new backups.
+
+    Not emitted when the repo host pulls and writes: then its configuration
+    decides, and a line here would only look as if it did something.
+    """
+    return ["repo1-bundle=" + (settings.get("PGBR_BUNDLE") or "y").strip()]
+
+
 def _cipher_lines(settings):
     """repo1-cipher-*, in [global] on purpose.
 
@@ -307,14 +326,15 @@ def _repo_section(settings):
             # es fand bisher nur keine Regel vor. Neue Befugnis entsteht
             # dadurch nicht: `odoo pgbackrest expire` gibt es hier laengst.
             lines += _retention_lines(settings)
+            lines += _bundle_lines(settings)
         lines += _cipher_lines(settings)
         return "\n".join(lines)
 
     lines += [
         "repo1-path=/var/lib/pgbackrest",
         "repo1-block=" + (settings.get("PGBR_BLOCK") or "y").strip(),
-        "repo1-bundle=" + (settings.get("PGBR_BUNDLE") or "y").strip(),
     ]
+    lines += _bundle_lines(settings)
 
     lines += _retention_lines(settings)
     lines += _cipher_lines(settings)
