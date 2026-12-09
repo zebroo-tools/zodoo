@@ -490,6 +490,91 @@ def test_return_point_is_archived_and_kept_with_its_timeline(
     ]
     assert checks == [["check"]]
     assert tl.return_points(config) == [point]
+    assert point["expires_at"] == point["at"] + 7 * 86400
+
+
+def test_return_point_days_setting(tmp_path):
+    config = _Config(tmp_path)
+    assert tl._return_point_days(config) == 7
+    config.pgbr_timeline_return_point_days = "2"
+    assert tl._return_point_days(config) == 2
+    # A missing or unusable value falls back to the default, so a typo in
+    # the setting cannot break the cron run.
+    config.pgbr_timeline_return_point_days = ""
+    assert tl._return_point_days(config) == 7
+    config.pgbr_timeline_return_point_days = "kaputt"
+    assert tl._return_point_days(config) == 7
+
+
+def test_expired_points_are_hidden_and_refused(tmp_path):
+    config = _Config(tmp_path)
+    now = 1_000_000
+    tl._write_json(
+        tl.timeline_dir(config) / "return_points.json",
+        [
+            {
+                "name": "pre_jump_a",
+                "tli": 1,
+                "at": now - 100,
+                "jump_to": "x",
+                "expires_at": now + 100,
+            },
+            {
+                "name": "pre_jump_b",
+                "tli": 1,
+                "at": now - 100,
+                "jump_to": "x",
+                "expires_at": now - 1,
+            },
+        ],
+    )
+
+    kept = tl.return_points(config, now=now)
+    assert [p["name"] for p in kept] == ["pre_jump_a"]
+    # show --json lists the kept ones, and jump refuses the expired by name.
+    with pytest.raises(click.UsageError):
+        tl.jump_arguments(kept, return_point="pre_jump_b")
+
+
+def test_purge_removes_expired_and_expires_old_points(tmp_path):
+    config = _Config(tmp_path)
+    now = 1_000_000
+    tl._write_json(
+        tl.timeline_dir(config) / "return_points.json",
+        [
+            {
+                "name": "pre_jump_a",
+                "tli": 1,
+                "at": 1,
+                "jump_to": "x",
+                "expires_at": now + 10,
+            },
+            {
+                "name": "pre_jump_b",
+                "tli": 1,
+                "at": 1,
+                "jump_to": "x",
+                "expires_at": now - 10,
+            },
+            # Written before the retention existed: no expiry yet.
+            {"name": "pre_jump_c", "tli": 1, "at": 1, "jump_to": "x"},
+        ],
+    )
+    gemeldet = []
+
+    removed = tl.purge_return_points(config, gemeldet.append, now=now)
+
+    assert removed == 1
+    assert gemeldet and "pre_jump_b" in gemeldet[0]
+    kept = tl.return_points(config, now=now)
+    assert [p["name"] for p in kept] == ["pre_jump_a", "pre_jump_c"]
+    c = next(p for p in kept if p["name"] == "pre_jump_c")
+    assert c["expires_at"] == now + 7 * 86400
+
+
+def test_purge_is_quiet_without_points(tmp_path):
+    config = _Config(tmp_path)
+    assert tl.purge_return_points(config, now=1_000_000) == 0
 
 
 def test_restore_names_the_timeline_of_an_older_branch(monkeypatch):
@@ -505,6 +590,9 @@ def test_restore_names_the_timeline_of_an_older_branch(monkeypatch):
 
     class _Cfg:
         force = True
+        # The restore looks for a filestore mark under ODOO_FILES (main's
+        # marks feature); a timeline jump has none - the filestore stays.
+        ODOO_FILES = None
 
     pgbr._perform_restore(
         None, _Cfg(), None, None, "pre_jump_1", target_timeline=3

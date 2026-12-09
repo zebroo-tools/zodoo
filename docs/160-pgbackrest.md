@@ -695,11 +695,12 @@ odoo pgbackrest timeline show --system   # include pure cron/bus transactions
 odoo pgbackrest timeline show --json     # what the zCloud portal reads
 ```
 
-| Setting                      | Default       | Meaning                                                 |
-| ---------------------------- | ------------- | ------------------------------------------------------- |
-| `PGBR_TIMELINE`              | `0`           | turns the cron job on                                   |
-| `PGBR_TIMELINE_CRON`         | `*/5 * * * *` | schedule of `timeline update`; empty = no cron          |
-| `PGBR_TIMELINE_MAX_SEGMENTS` | `32`          | segments read per run, so a backlog catches up in steps |
+| Setting                           | Default       | Meaning                                                 |
+| --------------------------------- | ------------- | ------------------------------------------------------- |
+| `PGBR_TIMELINE`                   | `0`           | turns the cron job on                                   |
+| `PGBR_TIMELINE_CRON`              | `*/5 * * * *` | schedule of `timeline update`; empty = no cron          |
+| `PGBR_TIMELINE_MAX_SEGMENTS`      | `32`          | segments read per run, so a backlog catches up in steps |
+| `PGBR_TIMELINE_RETURN_POINT_DAYS` | `7`           | how long a return point stays a way back (see below)    |
 
 How it works: `update` asks postgres for the last archived segment, fetches
 the new segments with `archive-get` into a temporary directory of the postgres
@@ -760,6 +761,12 @@ Know this before you use it:
 
 - **Every change after the target leaves the database.** The return point
   keeps them reachable, as long as the WAL is within the retention.
+- **A return point is a way back for seven days.** Every point carries its
+  expiry (`PGBR_TIMELINE_RETURN_POINT_DAYS`); the timeline cron removes it
+  once it is past. Gone means gone as a way back: it is listed no more and
+  `--return-point` refuses it. The WAL behind it stays in the archive until
+  the repository retention ends - pgBackRest expires whole backups, never a
+  single point.
 - **The target is inclusive.** pgBackRest restores up to and including the
   transactions committed at the target time, so the commit time of a
   transaction from `show --segment` means "the state right after it".
@@ -972,10 +979,10 @@ update, or non-interactive as `odoo -f pgbackrest restore --target-name
 before Odoo starts again. Restores by `--target-time` or to a backup leave the
 filestore alone.
 
-| Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                          |
-| ---------------------------------------- | --------------------------------------------- | -------------------------------- |
+| Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                                                                 |
+| ---------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- |
 | `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update (update guard markers only, see below) |
-| `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update |
+| `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update                                        |
 
 If the mark cannot be taken (no host-side filestore, a legacy `<db> ->
 _common` symlink — run `odoo filestore unshare` —, a filesystem without

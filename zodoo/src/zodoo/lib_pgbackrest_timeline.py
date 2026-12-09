@@ -585,6 +585,8 @@ def run_update(config, max_segments, out=click.echo):
     from .lib_pgbackrest import _stanza
 
     base = timeline_dir(config)
+    # Return points past their retention go first, whatever the archive did.
+    purge_return_points(config, out)
     state_path = base / "state.json"
     state = _read_json(state_path)
     last = _last_archived(config)
@@ -692,8 +694,69 @@ def current_timeline(config):
     return int(row[0][:8], 16)
 
 
-def return_points(config):
-    return _read_json(timeline_dir(config) / "return_points.json", [])
+RETURN_POINT_DAYS_DEFAULT = 7
+
+
+def _return_point_days(config):
+    """How long a return point stays a way back (days).
+
+    PGBR_TIMELINE_RETURN_POINT_DAYS; a missing or unusable value falls back
+    to the default, so a typo in the setting cannot break the cron run.
+    """
+    try:
+        days = int(getattr(config, "pgbr_timeline_return_point_days", None))
+    except (TypeError, ValueError):
+        days = 0
+    return days if days > 0 else RETURN_POINT_DAYS_DEFAULT
+
+
+def _point_expired(point, now):
+    """A point at or past its expiry. Points written before the retention
+    existed carry no expiry - the next purge gives them one, and until then
+    they stay a way back."""
+    expires = point.get("expires_at")
+    return expires is not None and now >= expires
+
+
+def return_points(config, now=None):
+    """Return points still within their retention (see purge_return_points)."""
+    now = time.time() if now is None else now
+    points = _read_json(timeline_dir(config) / "return_points.json", [])
+    return [p for p in points if not _point_expired(p, now)]
+
+
+def purge_return_points(config, out=None, now=None):
+    """Drop return points past their retention. Returns how many were removed.
+
+    Runs with every timeline update. Gone means gone as a way back: the
+    point is no longer listed and `jump --return-point` refuses it. The WAL
+    behind it stays in the archive until the repository retention ends -
+    pgBackRest expires whole backups, never a single point.
+    """
+    now = int(time.time()) if now is None else int(now)
+    path = timeline_dir(config) / "return_points.json"
+    points = _read_json(path, [])
+    if not points:
+        return 0
+    days = _return_point_days(config)
+    kept, removed, changed = [], 0, False
+    for p in points:
+        if p.get("expires_at") is None:
+            p = dict(p, expires_at=now + days * 86400)
+            changed = True
+        if now < p["expires_at"]:
+            kept.append(p)
+        else:
+            removed += 1
+            changed = True
+            if out:
+                out(
+                    f"timeline: return point {p['name']} past its "
+                    "retention, removed"
+                )
+    if changed:
+        _write_json(path, kept)
+    return removed
 
 
 def set_return_point(config, jump_to):
@@ -702,7 +765,9 @@ def set_return_point(config, jump_to):
     A named restore point on the current timeline, its segment forced into
     the archive. The timeline is kept with it: after the jump postgres writes
     on a new timeline, and the point is only reachable when the old one is
-    named on the way back.
+    named on the way back. The point is a way back for
+    PGBR_TIMELINE_RETURN_POINT_DAYS days (default 7); the timeline cron
+    removes it afterwards (purge_return_points).
     """
     from .lib_pgbackrest import _pgbr
     from .tools import _execute_sql
@@ -718,11 +783,13 @@ def set_return_point(config, jump_to):
     )
     # Returns once the segment holding the point is in the repository.
     _pgbr(config, ["check"], interactive=False)
+    now = int(time.time())
     point = {
         "name": name,
         "tli": tli,
-        "at": int(time.time()),
+        "at": now,
         "jump_to": jump_to,
+        "expires_at": now + _return_point_days(config) * 86400,
     }
     path = timeline_dir(config) / "return_points.json"
     _write_json(path, _read_json(path, []) + [point])
