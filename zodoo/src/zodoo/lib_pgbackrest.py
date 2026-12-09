@@ -572,6 +572,14 @@ def pgbackrest_restore(
     if target_time:
         target_time = _parse_target_time(target_time)
 
+    if target_name and not backup_label:
+        mark = _find_mark(config, target_name)
+        if mark and mark.get("backup_label"):
+            # Without it pgbackrest starts from the newest backup, which for
+            # an older mark lies after the restore point - recovery would
+            # then never reach it.
+            backup_label = mark["backup_label"]
+
     _perform_restore(
         ctx,
         config,
@@ -604,6 +612,19 @@ def _perform_restore(
             f"{what}.",
             fg="red",
         )
+        if target_name:
+            mark = _filestore_mark_for(config, target_name)
+            if mark:
+                click.secho(
+                    f"The filestore is rewound as well, from {mark}.",
+                    fg="yellow",
+                )
+            else:
+                click.secho(
+                    f"There is no filestore mark for '{target_name}': only "
+                    "the database goes back, attachments stay as they are.",
+                    fg="red",
+                )
         if not keep_previous:
             # Worth saying out loud, because it differs from what the barman
             # path did: that one staged the recovery elsewhere and kept the old
@@ -719,6 +740,21 @@ def _perform_restore(
             "`odoo pgbackrest info` and the log in "
             "$HOST_RUN_DIR/pgbackrest.logs."
         )
+
+    if target_name:
+        # Odoo is still down here, and the database restore went through -
+        # the one moment the filestore can be swapped without anybody
+        # writing to it.
+        rewound = _rewind_filestore(config, target_name)
+        if _find_mark(config, target_name):
+            if rewound:
+                _remark_filestore(config, target_name)
+            for dropped in drop_marks_after(config, target_name):
+                click.secho(
+                    f"Mark '{dropped}' was set after '{target_name}' and can "
+                    "no longer be reached - removed.",
+                    fg="yellow",
+                )
 
     # pgbackrest writes recovery.signal and the restore_command into
     # postgresql.auto.conf itself, so unlike the barman path there is nothing
@@ -1003,6 +1039,20 @@ VERIFY_DB_TIMEOUT = 1800
 # bench ("repo_verify_timeout" in stanzas). Keep it above protocol_timeout, so
 # that pgBackRest reports its own error before the docker client aborts.
 REPO_VERIFY_TIMEOUT = 4 * 3600
+
+# Parallel pgBackRest processes of the bench (verify, restore probe). Behind a
+# link with high latency the bench is bound by the number of requests in
+# flight, not by bandwidth: in December 2026 one backup set on a NAS behind a
+# VPN took 499 s with 4 processes and 164 s with 16, reading the same 440 MB.
+# Overridable globally or per area on the bench ("process_max").
+BENCH_PROCESS_MAX = 4
+
+# Role the restore probe connects as (psql -U). The official postgres image
+# creates "postgres"; a cluster initialised with POSTGRES_USER=<name> has only
+# that role, and the probe would fail with 'role "postgres" does not exist'
+# although the restore itself worked. Overridable per area on the bench
+# ("db_user" in stanzas).
+VERIFY_DB_USER = "postgres"
 
 # Ab wann ein fremdes verify_*-Volume als liegengeblieben gilt. Juenger kann es
 # die Probe sein, die gerade daneben laeuft (der Pruefstand faehrt zwei
@@ -1362,13 +1412,15 @@ def _verify_minimums(postgres_image, volume, mounts):
     return werte
 
 
-def _verify_query(container, frage, db="postgres", timeout=180):
+def _verify_query(
+    container, frage, db="postgres", timeout=180, user=VERIFY_DB_USER
+):
     return _docker(
         "exec",
         container,
         "psql",
         "-U",
-        "postgres",
+        user,
         "-d",
         db,
         "-tAc",
@@ -1378,7 +1430,7 @@ def _verify_query(container, frage, db="postgres", timeout=180):
     )
 
 
-def _verify_read_user_data(container):
+def _verify_read_user_data(container, user=VERIFY_DB_USER):
     """Die eigentliche Frage - und sie geht an NUTZDATEN, nicht an den Katalog.
 
     Ein Cluster, der hochfaehrt und erst beim ersten echten Lesen auf eine
@@ -1390,6 +1442,7 @@ def _verify_read_user_data(container):
         container,
         "SELECT datname FROM pg_database WHERE datallowconn "
         "AND NOT datistemplate ORDER BY pg_database_size(oid) DESC LIMIT 1",
+        user=user,
     ).stdout.strip()
     if not db:
         raise VerifyFailed(
@@ -1404,6 +1457,7 @@ def _verify_read_user_data(container):
         "AND n.nspname NOT IN ('pg_catalog','information_schema') "
         "ORDER BY c.relpages DESC LIMIT 1",
         db=db,
+        user=user,
     ).stdout.strip()
     if not tabelle:
         raise VerifyFailed(
@@ -1411,7 +1465,9 @@ def _verify_read_user_data(container):
             "zwar lesbar, aber leer"
         )
 
-    out = _verify_query(container, f"SELECT count(*) FROM {tabelle}", db=db)
+    out = _verify_query(
+        container, f"SELECT count(*) FROM {tabelle}", db=db, user=user
+    )
     if out.returncode != 0 or not out.stdout.strip().isdigit():
         raise VerifyFailed(
             f"{db}.{tabelle} laesst sich nicht lesen: "
@@ -1420,7 +1476,9 @@ def _verify_read_user_data(container):
     return {"database": db, "table": tabelle, "rows": int(out.stdout.strip())}
 
 
-def _verify_start_and_read(postgres_image, volume, mounts, container):
+def _verify_start_and_read(
+    postgres_image, volume, mounts, container, user=VERIFY_DB_USER
+):
     parameter = []
     for schluessel, wert in sorted(
         _verify_minimums(postgres_image, volume, mounts).items()
@@ -1474,8 +1532,11 @@ def _verify_start_and_read(postgres_image, volume, mounts, container):
                 "die zurueckgespielte Datenbank ist beim Start ausgestiegen:\n"
                 + protokoll()
             )
-        if _verify_query(container, "SELECT 1").stdout.strip() == "1":
-            return _verify_read_user_data(container)
+        if (
+            _verify_query(container, "SELECT 1", user=user).stdout.strip()
+            == "1"
+        ):
+            return _verify_read_user_data(container, user=user)
         time.sleep(5)
 
     raise VerifyFailed(
@@ -1485,8 +1546,72 @@ def _verify_start_and_read(postgres_image, volume, mounts, container):
 
 
 # Dockers Antworten auf `rm -f`, die nur heissen "ist schon weg bzw. wird gerade
-# weggeraeumt". Beides ist kein Befund.
-_CLEANUP_HARMLOS = ("No such container", "is already in progress")
+# weggeraeumt". Beides ist kein Befund. "is not running" is docker's answer to
+# `kill` on a container that already stopped - no finding either.
+_CLEANUP_HARMLOS = (
+    "No such container",
+    "is already in progress",
+    "is not running",
+)
+
+# Grace period for `docker stop` before docker sends SIGKILL itself.
+CONTAINER_STOP_GRACE = 30
+
+
+def _docker_attempt(fehler, *cmd, timeout=300):
+    """Run a cleanup docker command; record a failure in `fehler`, never raise.
+
+    Cleanup must not tip the result of a check - but it must not swallow
+    what went wrong either.
+    """
+    try:
+        return _docker(*cmd, check=False, timeout=timeout)
+    except Exception as ex:  # noqa: BLE001 - cleanup tips nothing
+        fehler.append(f"docker {' '.join(cmd)}: {type(ex).__name__}: {ex}")
+        return None
+
+
+def _docker_message(out):
+    return (out.stderr or out.stdout or "").strip()
+
+
+def _cleanup_findings(out):
+    """Lines of a failed cleanup command that are more than "already gone"."""
+    return [
+        z
+        for z in _docker_message(out).splitlines()
+        if z.strip() and not any(h in z for h in _CLEANUP_HARMLOS)
+    ]
+
+
+def _stop_container(name):
+    """Stop a container whose docker client was given up on.
+
+    A timeout in _docker kills only the docker CLIENT; the container behind it
+    keeps running and keeps its memory and I/O. So the container is stopped
+    by name: `docker stop` first, `docker kill` if that does not work.
+    Returns None or a note on what is still running.
+    """
+    fehler = []
+    out = _docker_attempt(
+        fehler,
+        "stop",
+        "-t",
+        str(CONTAINER_STOP_GRACE),
+        name,
+        timeout=CONTAINER_STOP_GRACE + 60,
+    )
+    if out is not None and (not out.returncode or not _cleanup_findings(out)):
+        return None
+    out = _docker_attempt(fehler, "kill", name)
+    if out is not None and (not out.returncode or not _cleanup_findings(out)):
+        return None
+    if out is not None:
+        fehler.append(
+            f"Container {name} nicht gestoppt: "
+            + "\n".join(_cleanup_findings(out))
+        )
+    return "\n".join(fehler)[-1000:]
 
 
 def _verify_cleanup(container, volume):
@@ -1503,24 +1628,17 @@ def _verify_cleanup(container, volume):
     Hilfscontainer.
     """
     fehler = []
-
-    def versuche(*cmd):
-        try:
-            return _docker(*cmd, check=False, timeout=300)
-        except Exception as ex:  # noqa: BLE001 - Aufraeumen kippt nichts
-            fehler.append(f"docker {' '.join(cmd)}: {type(ex).__name__}: {ex}")
-            return None
-
-    def meldung(out):
-        return (out.stderr or out.stdout or "").strip()
-
-    out = versuche("ps", "-aq", "--filter", f"volume={volume}")
+    out = _docker_attempt(fehler, "ps", "-aq", "--filter", f"volume={volume}")
     halter = []
     if out is not None and out.returncode:
-        fehler.append(f"Container am Volume nicht ermittelbar: {meldung(out)}")
+        fehler.append(
+            f"Container am Volume nicht ermittelbar: {_docker_message(out)}"
+        )
     elif out is not None:
         halter = out.stdout.split()
-    out = versuche("rm", "-f", container, f"{container}-restore", *halter)
+    out = _docker_attempt(
+        fehler, "rm", "-f", container, f"{container}-restore", *halter
+    )
     if out is not None and out.returncode:
         # "No such container" fuer laengst entfernte Namen ist hier normal
         # (--rm, oder es kam gar nicht so weit) und kein Befund. Ebenso
@@ -1528,18 +1646,13 @@ def _verify_cleanup(container, volume):
         # Containers raeumt gerade selbst auf. Bleibt dabei etwas haengen, zeigt
         # es spaetestens `volume rm` unten. Alles andere ist der eigentliche
         # Grund, warum das Volume gleich nicht weggeht.
-        rest = [
-            z
-            for z in meldung(out).splitlines()
-            if z.strip() and not any(h in z for h in _CLEANUP_HARMLOS)
-        ]
+        rest = _cleanup_findings(out)
         if rest:
             fehler.append("Container nicht entfernt: " + "\n".join(rest))
-    out = versuche("volume", "rm", "-f", volume)
+    out = _docker_attempt(fehler, "volume", "rm", "-f", volume)
     if out is not None and out.returncode:
         fehler.append(
-            f"Volume {volume} nicht entfernt: "
-            + (out.stderr or out.stdout or "").strip()
+            f"Volume {volume} nicht entfernt: " + _docker_message(out)
         )
     return "\n".join(fehler)[-1000:] or None
 
@@ -1700,7 +1813,13 @@ def _probe(umgebung, stanza):
             timeout=umgebung.get("restore_timeout", VERIFY_RESTORE_TIMEOUT),
         )
         ergebnis.update(
-            _verify_start_and_read(pg_image, volume, mounts, container)
+            _verify_start_and_read(
+                pg_image,
+                volume,
+                mounts,
+                container,
+                user=umgebung.get("db_user", VERIFY_DB_USER),
+            )
         )
         ergebnis["result"] = "passed"
     except VerifyFailed as ex:
@@ -1811,6 +1930,46 @@ def _protocol_timeout(bench, stanza):
     return wert
 
 
+def _process_max(bench, stanza):
+    """process-max for the bench's pgbackrest.conf, checked.
+
+    pgBackRest accepts 1 to 999. An invalid value fails as a config error
+    before anything runs, not as a start error inside the container.
+    """
+    wert = bench.get("process_max", BENCH_PROCESS_MAX)
+    # bool is an int in Python - `true` would otherwise mean one process.
+    if (
+        isinstance(wert, bool)
+        or not isinstance(wert, int)
+        or not 1 <= wert <= 999
+    ):
+        raise VerifyFailed(
+            f"process_max fuer {stanza} ungueltig: {wert!r} "
+            "(erwartet: ganze Zahl von 1 bis 999)"
+        )
+    return wert
+
+
+def _db_user(bench, stanza):
+    """The role the restore probe connects as, checked.
+
+    It is passed to psql as an argument, so a value starting with "-" would be
+    read as an option; whitespace or an empty string can never be a role here.
+    """
+    wert = bench.get("db_user", VERIFY_DB_USER)
+    if (
+        not isinstance(wert, str)
+        or not wert
+        or wert.startswith("-")
+        or any(c.isspace() for c in wert)
+    ):
+        raise VerifyFailed(
+            f"db_user fuer {stanza} ungueltig: {wert!r} "
+            '(erwartet: Rollenname, z. B. "postgres")'
+        )
+    return wert
+
+
 def bench_conf_text(bench, stanza):
     """Die pgbackrest.conf, mit der der Pruefstand liest.
 
@@ -1868,7 +2027,7 @@ def bench_conf_text(bench, stanza):
     zeilen += [
         "log-level-console=info",
         "log-level-file=off",
-        "process-max=4",
+        f"process-max={_process_max(bench, stanza)}",
         f"protocol-timeout={_protocol_timeout(bench, stanza)}",
         "",
         f"[{stanza}]",
@@ -2092,6 +2251,7 @@ def run_verify_bench(bench, stanza):
         umgebung["restore_timeout"] = _seconds_setting(
             eigen, "restore_timeout", VERIFY_RESTORE_TIMEOUT, stanza
         )
+        umgebung["db_user"] = _db_user(eigen, stanza)
     except VerifyFailed as ex:
         shutil.rmtree(arbeitsordner, ignore_errors=True)
         return {
@@ -2225,21 +2385,355 @@ def _wal_gaps_after_backup(bereiche, starts):
     return luecken
 
 
+def _pgbr_bench_run(umgebung, *args, timeout):
+    """Run one pgbackrest command of the bench against the area's repository.
+
+    The container gets a fixed name: the run's `container_prefix` (area and
+    run id) plus a counter, so each call is unique and can be found again.
+    If the docker client is abandoned - timeout, Ctrl-C, SIGTERM - the
+    container is stopped by that name; a note on anything left running goes
+    to umgebung["cleanup_errors"]. The exception itself is re-raised, so the
+    callers keep their handling.
+    """
+    umgebung.setdefault(
+        "container_prefix", f"pgbr-bench-{uuid.uuid4().hex[:10]}"
+    )
+    umgebung["container_count"] = umgebung.get("container_count", 0) + 1
+    name = f"{umgebung['container_prefix']}-{umgebung['container_count']}"
+    try:
+        return _docker(
+            "run",
+            "--rm",
+            "--name",
+            name,
+            *sum((["-v", m] for m in umgebung["mounts"]), []),
+            *_pgbr_als_benutzer(
+                umgebung["pgbackrest_image"], umgebung.get("run_user")
+            ),
+            *args,
+            timeout=timeout,
+        )
+    except VerifyFailed:
+        # The container has exited already and --rm took it away.
+        raise
+    except BaseException:
+        liegengeblieben = _stop_container(name)
+        if liegengeblieben:
+            umgebung.setdefault("cleanup_errors", []).append(liegengeblieben)
+        raise
+
+
+def _backup_info_bench(umgebung, stanza):
+    out = _pgbr_bench_run(
+        umgebung, "--stanza", stanza, "info", "--output=json", timeout=300
+    )
+    return json.loads(out.stdout)
+
+
 def _backup_starts_bench(umgebung, stanza):
-    out = _docker(
-        "run",
-        "--rm",
-        *sum((["-v", m] for m in umgebung["mounts"]), []),
-        *_pgbr_als_benutzer(
-            umgebung["pgbackrest_image"], umgebung.get("run_user")
-        ),
+    return _oldest_backup_starts(_backup_info_bench(umgebung, stanza))
+
+
+# Modes of `repo-verify`. "full" reads the whole repository every time.
+# "incremental" reads only backup sets that never passed before, plus the WAL
+# each of them needs, and checks the rest of the WAL chain by listing only.
+# Meant for append-only stores (object lock) behind a slow link, where a full
+# read grows with every week and no longer fits into one night; bit rot of
+# objects that were already verified is then the job of the storage itself
+# (e.g. a ZFS scrub).
+REPO_VERIFY_MODES = ("full", "incremental")
+
+# PostgreSQL's default WAL segment size. Only needed to tell whether two WAL
+# segment names follow each other (incremental mode). Overridable per area
+# ("wal_segment_size" in bytes) for clusters initialised with another size.
+WAL_SEGMENT_SIZE = 16 * 1024 * 1024
+
+# A finished WAL file: <segment>-<sha1>[.<compression>]. Anchored at the end
+# like pgBackRest's own WAL_SEGMENT_FILE_REGEXP, so leftovers such as
+# "<segment>-<sha1>.zst.pgbackrest.tmp" from an interrupted upload are ignored
+# instead of being counted as a second copy of the segment.
+_WAL_FILE_RE = re.compile(
+    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})"
+    r"-[0-9a-f]{40}(\.(gz|bz2|lz4|zst|xz))?$"
+)
+
+
+def _repo_verify_mode(bench, stanza):
+    """The configured mode, checked before anything is read."""
+    modus = bench.get("repo_verify_mode", "full")
+    if modus not in REPO_VERIFY_MODES:
+        raise VerifyFailed(
+            f"repo_verify_mode fuer {stanza} ungueltig: {modus!r} "
+            f"(erwartet: {' oder '.join(REPO_VERIFY_MODES)})"
+        )
+    if modus == "incremental" and not bench.get("repo_verify_state"):
+        raise VerifyFailed(
+            f"repo_verify_mode incremental fuer {stanza} braucht "
+            "repo_verify_state (Datei, die sich die gepruefte Sicherungen "
+            "merkt)"
+        )
+    return modus
+
+
+def _wal_segment_size(bench, stanza):
+    wert = bench.get("wal_segment_size", WAL_SEGMENT_SIZE)
+    # A valid size is a power of two that divides the 4 GiB of one WAL log
+    # file evenly - anything else is a typo.
+    if (
+        isinstance(wert, bool)
+        or not isinstance(wert, int)
+        or wert <= 0
+        or wert & (wert - 1)
+        or wert > 0x100000000
+    ):
+        raise VerifyFailed(
+            f"wal_segment_size fuer {stanza} ungueltig: {wert!r} "
+            "(erwartet: Bytes, Zweierpotenz, z. B. 16777216)"
+        )
+    return wert
+
+
+def _next_wal_segment(segment, segment_size):
+    """The segment name that follows `segment` on the same timeline."""
+    timeline = segment[:8]
+    log = int(segment[8:16], 16)
+    seg = int(segment[16:24], 16) + 1
+    if seg == 0x100000000 // segment_size:
+        log, seg = log + 1, 0
+    return f"{timeline}{log:08X}{seg:08X}"
+
+
+def _wal_ranges_from_listing(listing, segment_size):
+    """WAL ranges per archiveId from `repo-ls --recurse --output=json`.
+
+    Same rules as `pgbackrest verify`: a range ends where the next segment is
+    missing or the timeline changes, and a segment stored twice (with
+    different checksums) is a defect and does not count as present.
+    Returns (ranges, messages) with ranges in the format of
+    _read_verify_output.
+    """
+    je_kennung = {}
+    for name in listing or {}:
+        treffer = _WAL_FILE_RE.match(name)
+        if treffer:
+            je_kennung.setdefault(treffer["archive"], []).append(
+                treffer["segment"]
+            )
+
+    bereiche = []
+    meldungen = []
+    for kennung in sorted(je_kennung, key=lambda k: int(k.rsplit("-", 1)[1])):
+        segmente = sorted(je_kennung[kennung])
+        doppelt = {s for s in segmente if segmente.count(s) > 1}
+        for s in sorted(doppelt):
+            meldungen.append(f"doppeltes WAL-Segment {s} in {kennung}")
+        bereich = None
+        for s in sorted(set(segmente) - doppelt):
+            if (
+                bereich
+                and _next_wal_segment(bereich["bis"], segment_size) == s
+            ):
+                bereich["bis"] = s
+                continue
+            bereich = {"archive": kennung, "von": s, "bis": s}
+            bereiche.append(bereich)
+    return bereiche, meldungen
+
+
+def _backup_labels(info):
+    """All backup set labels of the stanza, oldest first."""
+    daten = (info or [{}])[0]
+    return sorted(
+        b["label"] for b in daten.get("backup") or [] if b.get("label")
+    )
+
+
+def _load_verified(pfad, store, stanza):
+    """Labels that already passed, from the state file of incremental mode.
+
+    A missing file is a first run. An unreadable one is an error: silently
+    starting from scratch would hide that the state got lost.
+    """
+    if not os.path.exists(pfad):
+        return {}
+    try:
+        with open(pfad) as fh:
+            daten = json.load(fh)
+    except (OSError, ValueError) as ex:
+        raise VerifyFailed(
+            f"repo_verify_state {pfad} nicht lesbar: {ex}"
+        ) from ex
+    return dict(
+        ((daten.get(store) or {}).get(stanza) or {}).get("verified") or {}
+    )
+
+
+def _save_verified(pfad, store, stanza, verified):
+    """Write the state atomically, so an abort never leaves half a file."""
+    daten = {}
+    if os.path.exists(pfad):
+        with open(pfad) as fh:
+            daten = json.load(fh)
+    daten.setdefault(store, {}).setdefault(stanza, {})["verified"] = verified
+    os.makedirs(os.path.dirname(os.path.abspath(pfad)), exist_ok=True)
+    tmp = f"{pfad}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(daten, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, pfad)
+
+
+def _set_wal_gap_fields(ergebnis, bereiche, starts):
+    """wal_bereiche, wal_gaps and wal_gaps_after_backup for the result.
+
+    `starts` is a callable, so the info call only happens when there is a
+    gap to judge.
+    """
+    ergebnis["wal_bereiche"] = bereiche
+    ergebnis["wal_gaps"] = _wal_gaps(bereiche)
+    if not ergebnis["wal_gaps"]:
+        ergebnis["wal_gaps_after_backup"] = 0
+        return
+    try:
+        ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
+            bereiche, starts()
+        )
+    except Exception as ex:  # noqa: BLE001
+        # Not measured must not look like "no gap": then every gap counts.
+        ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
+        ergebnis["wal_gaps_note"] = (
+            f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
+            f"{type(ex).__name__}: {ex}"
+        )[:500]
+
+
+def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
+    out = _pgbr_bench_run(
+        umgebung,
         "--stanza",
         stanza,
-        "info",
-        "--output=json",
-        timeout=300,
+        "verify",
+        # detail, weil erst auf dieser Stufe die WAL-Bereiche im Log
+        # stehen - und damit die Luecken, um die es geht.
+        "--log-level-console=detail",
+        timeout=timeout,
     )
-    return _oldest_backup_starts(json.loads(out.stdout))
+    text = (out.stdout or "") + (out.stderr or "")
+    urteil, meldungen, bereiche = _read_verify_output(text, stanza)
+    _set_wal_gap_fields(
+        ergebnis, bereiche, lambda: _backup_starts_bench(umgebung, stanza)
+    )
+    if urteil is None:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "verify ist nicht durchgelaufen:\n" + text[-1500:]
+    elif urteil == "ok":
+        ergebnis["result"] = "passed"
+    else:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "; ".join(meldungen)[:2000]
+    ergebnis["meldungen"] = meldungen[:20]
+
+
+def _repo_verify_incremental(eigen, umgebung, stanza, timeout, ergebnis):
+    """Verify only the backup sets that never passed, then the WAL chain.
+
+    Each new set runs as `verify --set <label>`: that reads the set's own
+    files, the files it references in older sets and the WAL needed to make
+    it consistent. A set is remembered only after it passed, right away, so
+    progress survives a later timeout. The WAL between the sets is checked
+    for gaps by listing the archive, without reading it.
+    """
+    frist = time.monotonic() + timeout
+    pfad = eigen["repo_verify_state"]
+    store = ergebnis["store"]
+    segment_size = _wal_segment_size(eigen, stanza)
+
+    info = _backup_info_bench(umgebung, stanza)
+    labels = _backup_labels(info)
+    geprueft = _load_verified(pfad, store, stanza)
+    # Expired sets drop out, so the state does not grow without end.
+    geprueft = {k: v for k, v in geprueft.items() if k in labels}
+    neu = [label for label in labels if label not in geprueft]
+
+    meldungen = []
+    bestanden = []
+    beanstandet = []
+    offen = list(neu)
+    for label in neu:
+        rest = int(frist - time.monotonic())
+        if rest <= 0:
+            break
+        try:
+            out = _pgbr_bench_run(
+                umgebung,
+                "--stanza",
+                stanza,
+                "verify",
+                "--set",
+                label,
+                "--log-level-console=detail",
+                timeout=rest,
+            )
+        except subprocess.TimeoutExpired:
+            break
+        except VerifyFailed as ex:
+            # One unreadable set must not hide the state of the others.
+            offen.remove(label)
+            beanstandet.append(label)
+            meldungen.append(f"{label}: {ex}"[:500])
+            continue
+        offen.remove(label)
+        text = (out.stdout or "") + (out.stderr or "")
+        urteil, gefunden, _ = _read_verify_output(text, stanza)
+        if urteil == "ok":
+            bestanden.append(label)
+            geprueft[label] = int(time.time())
+            _save_verified(pfad, store, stanza, geprueft)
+        elif urteil is None:
+            beanstandet.append(label)
+            meldungen.append(
+                f"{label}: verify ist nicht durchgelaufen: {text[-300:]}"
+            )
+        else:
+            beanstandet.append(label)
+            meldungen += [f"{label}: {m}" for m in gefunden]
+    # Also when nothing was new: a run that expired sets must not leave
+    # them in the state.
+    _save_verified(pfad, store, stanza, geprueft)
+
+    listing = json.loads(
+        _pgbr_bench_run(
+            umgebung,
+            "repo-ls",
+            f"archive/{stanza}",
+            "--recurse",
+            "--output=json",
+            timeout=1800,
+        ).stdout
+    )
+    bereiche, wal_meldungen = _wal_ranges_from_listing(listing, segment_size)
+    meldungen += wal_meldungen
+    _set_wal_gap_fields(
+        ergebnis, bereiche, lambda: _oldest_backup_starts(info)
+    )
+
+    ergebnis["mode"] = "incremental"
+    ergebnis["sets_total"] = len(labels)
+    ergebnis["sets_verified"] = bestanden
+    ergebnis["sets_failed"] = beanstandet
+    ergebnis["sets_open"] = offen
+    if offen:
+        meldungen.append(
+            f"Zeitlimit {timeout}s erreicht, {len(offen)} Sicherung(en) "
+            f"noch nicht geprueft (naechster Lauf macht weiter): "
+            + ", ".join(offen)
+        )
+    ergebnis["meldungen"] = meldungen[:20]
+    if meldungen:
+        ergebnis["result"] = "failed"
+        ergebnis["error"] = "; ".join(meldungen)[:2000]
+    else:
+        ergebnis["result"] = "passed"
 
 
 def run_repo_verify_bench(bench, stanza):
@@ -2257,6 +2751,9 @@ def run_repo_verify_bench(bench, stanza):
     NEUESTE Sicherung hoch und spielt kein WAL nach. Hier geht es um den
     ganzen Bestand - Luecken im WAL, beschaedigte Bloecke in aelteren
     Sicherungen.
+
+    With repo_verify_mode "incremental" only sets that never passed are read
+    (see _repo_verify_incremental).
     """
     eigen = dict(bench)
     eigen.update((bench.get("stanzas") or {}).get(stanza) or {})
@@ -2269,57 +2766,34 @@ def run_repo_verify_bench(bench, stanza):
         "kind": "repo-verify",
         "store": _store_name(eigen),
     }
+    umgebung = None
     try:
         eigen = _from_envelope(eigen, stanza)
         timeout = _seconds_setting(
             eigen, "repo_verify_timeout", REPO_VERIFY_TIMEOUT, stanza
         )
+        modus = _repo_verify_mode(eigen, stanza)
         umgebung = _bench_environment(eigen, stanza, arbeitsordner)
-        out = _docker(
-            "run",
-            "--rm",
-            *sum((["-v", m] for m in umgebung["mounts"]), []),
-            *_pgbr_als_benutzer(
-                umgebung["pgbackrest_image"], umgebung.get("run_user")
-            ),
-            "--stanza",
-            stanza,
-            "verify",
-            # detail, weil erst auf dieser Stufe die WAL-Bereiche im Log
-            # stehen - und damit die Luecken, um die es geht.
-            "--log-level-console=detail",
-            timeout=timeout,
+        umgebung["container_prefix"] = (
+            f"repo-verify-{stanza}-{uuid.uuid4().hex[:10]}"
         )
-        text = (out.stdout or "") + (out.stderr or "")
-        urteil, meldungen, bereiche = _read_verify_output(text, stanza)
-        ergebnis["wal_bereiche"] = bereiche
-        ergebnis["wal_gaps"] = _wal_gaps(bereiche)
-        if ergebnis["wal_gaps"]:
-            try:
-                ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
-                    bereiche, _backup_starts_bench(umgebung, stanza)
-                )
-            except Exception as ex:  # noqa: BLE001
-                # Nicht gemessen darf nicht wie "keine Luecke" aussehen:
-                # dann zaehlt jede Luecke.
-                ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
-                ergebnis["wal_gaps_note"] = (
-                    f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
-                    f"{type(ex).__name__}: {ex}"
-                )[:500]
-        else:
-            ergebnis["wal_gaps_after_backup"] = 0
-        if urteil is None:
-            ergebnis["result"] = "failed"
-            ergebnis["error"] = (
-                "verify ist nicht durchgelaufen:\n" + text[-1500:]
+        if modus == "incremental":
+            _repo_verify_incremental(
+                eigen, umgebung, stanza, timeout, ergebnis
             )
-        elif urteil == "ok":
-            ergebnis["result"] = "passed"
         else:
-            ergebnis["result"] = "failed"
-            ergebnis["error"] = "; ".join(meldungen)[:2000]
-        ergebnis["meldungen"] = meldungen[:20]
+            _repo_verify_full(umgebung, stanza, timeout, ergebnis)
+    except subprocess.TimeoutExpired as ex:
+        ergebnis["result"] = "failed"
+        gestoppt = (
+            "Pruefcontainer NICHT sicher gestoppt, siehe cleanup_error"
+            if (umgebung or {}).get("cleanup_errors")
+            else "Pruefcontainer gestoppt"
+        )
+        ergebnis["error"] = (
+            f"Zeitlimit {int(ex.timeout)}s erreicht, verify abgebrochen, "
+            f"{gestoppt} (Einstellung repo_verify_timeout)"
+        )
     except VerifyFailed as ex:
         ergebnis["result"] = "failed"
         ergebnis["error"] = str(ex)[-2000:]
@@ -2330,8 +2804,34 @@ def run_repo_verify_bench(bench, stanza):
         )[-2000:]
     finally:
         shutil.rmtree(arbeitsordner, ignore_errors=True)
+        liegengeblieben = (umgebung or {}).get("cleanup_errors")
+        if liegengeblieben:
+            ergebnis["cleanup_error"] = "\n".join(liegengeblieben)[-1000:]
     ergebnis["seconds"] = int(time.time() - begonnen)
     return ergebnis
+
+
+def _write_proof_file(report_to, ergebnis, infix):
+    """Write the proof file of ONE area into ``report_to``.
+
+    Called right after the area ends, not after the last one: the monitoring
+    reads these files, and a run over several areas takes hours. Written
+    later, a failed area would be reported only when all areas behind it have
+    finished.
+
+    The store is part of the NAME, not only of the content: the directory
+    collects the proofs of several stores, and whoever looks there should see
+    what is missing without opening a file.
+    """
+    ziel = Path(report_to)
+    ziel.mkdir(parents=True, exist_ok=True)
+    stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    datei = ziel / (
+        f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
+        f"-{infix}{stempel}.json"
+    )
+    datei.write_text(json.dumps(ergebnis, indent=1, sort_keys=True) + "\n")
+    click.secho(f"geschrieben: {datei}", fg="green")
 
 
 @pgbackrest.command(
@@ -2387,27 +2887,18 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
                 "auch kein Umschlag"
             )
-        ergebnisse = [run_verify_bench(bench, b) for b in bereiche]
+        # A generator, not a list: each area is reported as soon as it ends
+        # (see _write_proof_file).
+        ergebnisse = (run_verify_bench(bench, b) for b in bereiche)
     else:
         _ensure_pgbackrest(config)
         ergebnisse = [run_verify(config, stanza)]
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            # Der Bestand gehoert in den NAMEN, nicht nur in die Datei: die
-            # Ablage sammelt die Nachweise mehrerer Bestaende im selben Ordner,
-            # und wer dort hinschaut soll ohne Aufmachen sehen, was fehlt.
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2437,7 +2928,7 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 fg="yellow",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
@@ -2481,21 +2972,15 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
             f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
             "auch kein Umschlag"
         )
-    ergebnisse = [run_repo_verify_bench(bench, b) for b in bereiche]
+    # A generator, not a list: each area is reported as soon as it ends
+    # (see _write_proof_file).
+    ergebnisse = (run_repo_verify_bench(bench, b) for b in bereiche)
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-repo-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "repo-")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2506,6 +2991,12 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                 f"({ergebnis['seconds']}s).",
                 fg="green",
             )
+            if ergebnis.get("mode") == "incremental":
+                click.echo(
+                    f"  inkrementell: {len(ergebnis['sets_verified'])} neue "
+                    f"Sicherung(en) geprueft, {ergebnis['sets_total']} im "
+                    "Bestand; WAL dazwischen nur auf Luecken geprueft."
+                )
             if gaps:
                 relevant = ergebnis.get("wal_gaps_after_backup", gaps)
                 # Kein Fehlschlag - pgBackRest nennt das nicht Fehler, und vor
@@ -2528,7 +3019,7 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                 fg="red",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
@@ -2543,24 +3034,40 @@ def guard_update_enabled(config):
     )
 
 
+# Markers the update guard sets itself. Only these are cleaned up after a good
+# update; marks set by hand (`odoo pgbackrest mark`) stay until dropped.
+UPDATE_MARK_PREFIX = "pre_update_"
+# pg_create_restore_point accepts up to 63 bytes; the name also ends up in a
+# directory name and in a shell command line, hence the narrow alphabet.
+MARK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
+def _create_restore_point(config, marker):
+    """Set a named restore point and wait until its WAL is in the archive.
+
+    Raises on any failure.
+    """
+    from .tools import _execute_sql
+
+    conn = config.get_odoo_conn()
+    _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
+    # The marker lives in a WAL record, so the segment holding it has to be
+    # completed and archived before it can be recovered to. Unlike the
+    # barman path this needs no sleep: `check` returns once the segment has
+    # actually arrived in the repository.
+    _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
+    _pgbr(config, ["check"], interactive=False)
+
+
 def create_update_safepoint(config):
     """Create a named restore point and make sure its WAL reaches the archive.
 
     Returns the marker name, or None if that could not be arranged - in which
     case the update goes ahead without a safety net rather than being blocked.
     """
-    from .tools import _execute_sql
-
-    marker = "pre_update_" + arrow.now().format("YYYYMMDDHHmmss")
+    marker = UPDATE_MARK_PREFIX + arrow.now().format("YYYYMMDDHHmmss")
     try:
-        conn = config.get_odoo_conn()
-        _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
-        # The marker lives in a WAL record, so the segment holding it has to be
-        # completed and archived before it can be recovered to. Unlike the
-        # barman path this needs no sleep: `check` returns once the segment has
-        # actually arrived in the repository.
-        _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
-        _pgbr(config, ["check"], interactive=False)
+        _create_restore_point(config, marker)
     except Exception as ex:  # noqa: BLE001
         click.secho(
             f"Could not create a pgbackrest safepoint ({ex}); continuing "
@@ -2569,6 +3076,110 @@ def create_update_safepoint(config):
         )
         return None
     return marker
+
+
+def create_update_filestore_mark(config, marker):
+    """Hardlink-copy the filestore next to itself, named after ``marker``.
+
+    A rollback to ``marker`` swaps this copy back in, so attachments rewind
+    together with the database. Returns the mark path, or None - then the
+    update still goes ahead, and a rollback rewinds the database only.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        mark = lib_filestore.create_mark(db_dir, marker)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not create a filestore mark ({ex}). A rollback to "
+            f"'{marker}' will rewind the DATABASE ONLY - attachments stay on "
+            "the post-update state.",
+            fg="yellow",
+        )
+        return None
+    click.secho(f"Filestore mark set: {mark}", fg="green")
+    return mark
+
+
+def discard_update_filestore_marks(config):
+    """After a good update: drop update marks and swapped-out filestores.
+
+    Marks set by hand (`odoo pgbackrest mark`) are kept: the update did not
+    make them, and somebody still means to jump back to them.
+
+    Never raises - the update has succeeded, a leftover directory must not
+    turn that into a failure (or, worse, into a rollback offer).
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None:
+        return
+    try:
+        removed = lib_filestore.discard_marks(
+            db_dir, marker_prefix=UPDATE_MARK_PREFIX
+        )
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not remove old filestore marks next to {db_dir} ({ex}); "
+            "remove them by hand to free the directory entries.",
+            fg="yellow",
+        )
+        return
+    for path in removed:
+        click.secho(f"Removed filestore mark {path}", fg="yellow")
+
+
+def _filestore_mark_for(config, target_name):
+    """Path of the filestore mark for ``target_name`` if there is one."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None or not target_name:
+        return None
+    return lib_filestore.find_mark(db_dir, target_name)
+
+
+def _rewind_filestore(config, target_name):
+    """Swap the filestore mark for ``target_name`` in. Odoo must be down.
+
+    Without a mark only the database was rewound; that is said loudly, since
+    the result then has missing and orphaned attachments.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        failed = lib_filestore.restore_mark(db_dir, target_name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"FILESTORE NOT REWOUND: swapping in the mark for "
+            f"'{target_name}' failed ({ex}). The database is on the restore "
+            "point, the filestore is not - check the directories next to "
+            f"{db_dir} before Odoo writes new attachments.",
+            fg="red",
+        )
+        return False
+    if failed is None:
+        click.secho(
+            f"FILESTORE NOT REWOUND: there is no filestore mark for "
+            f"'{target_name}'. Only the database went back; attachments "
+            "added by the update stay as orphans and attachments it removed "
+            "are missing.",
+            fg="red",
+        )
+        return False
+    click.secho(
+        f"Filestore rewound to '{target_name}'. The replaced filestore is "
+        f"kept as {failed} until the next successful update.",
+        fg="green",
+    )
+    return True
 
 
 def offer_safepoint_rollback(ctx, config, marker, non_interactive):
@@ -2593,6 +3204,205 @@ def offer_safepoint_rollback(ctx, config, marker, non_interactive):
         return
     config.force = True
     _perform_restore(ctx, config, None, None, marker)
+
+
+# --------------------------------------------------------------------------- #
+# Marks set by hand                                                            #
+#                                                                              #
+# The same safety net as the update guard, on demand: a named restore point   #
+# plus a filestore mark, so database and attachments can later be rewound     #
+# together with `odoo -f pgbackrest restore --target-name <name>`.            #
+# --------------------------------------------------------------------------- #
+
+
+def _marks_file(config):
+    """Index of the marks set by hand, or None when the project has no run
+    dir (only the case for configs built outside a project)."""
+    run_dir = getattr(config, "HOST_RUN_DIR", None)
+    if not run_dir:
+        return None
+    return Path(run_dir) / "pgbackrest" / "marks.json"
+
+
+def read_marks(config):
+    """Marks set by hand, oldest first: [{name, created, backup_label,
+    filestore}]. An unreadable file counts as no marks."""
+    path = _marks_file(config)
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    return [m for m in data if isinstance(m, dict) and m.get("name")]
+
+
+def _write_marks(config, marks):
+    path = _marks_file(config)
+    if path is None:
+        raise click.ClickException("No project run dir - cannot store marks.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(marks, indent=2))
+    tmp.rename(path)
+
+
+def _find_mark(config, name):
+    return next((m for m in read_marks(config) if m["name"] == name), None)
+
+
+def _newest_backup_label(config):
+    """Label of the newest backup in the repository, or None.
+
+    A restore to a named point has to start from a backup taken BEFORE that
+    point - pgbackrest picks the newest backup by default and only selects
+    one by itself for time targets. So the label is recorded with the mark.
+    """
+    rows = _list_backups(config)
+    return rows[0][1] if rows else None
+
+
+def create_manual_mark(config, name):
+    """Restore point + filestore mark under ``name``, with writers stopped.
+
+    Returns the recorded mark. Aborts if the restore point cannot be set; a
+    missing filestore mark only warns (the mark then rewinds the database
+    only, and says so in ``filestore``).
+    """
+    from .lib_control_with_docker import (
+        start_update_blocking_roles,
+        stop_update_blocking_roles,
+    )
+
+    _ensure_pgbackrest(config)
+    if not MARK_NAME.match(name or ""):
+        abort(
+            f"Invalid mark name '{name}': use 1-63 letters, digits, '_' or '-'."
+        )
+    if name.startswith(UPDATE_MARK_PREFIX):
+        abort(
+            f"Names starting with '{UPDATE_MARK_PREFIX}' belong to the update "
+            "guard and are removed after the next update - choose another."
+        )
+    if _find_mark(config, name):
+        abort(f"A mark named '{name}' exists already.")
+    backup_label = _newest_backup_label(config)
+    if not backup_label:
+        abort(
+            "There is no backup in the repository yet - a restore point "
+            "cannot be recovered to without one. Run `odoo pgbackrest backup` "
+            "first."
+        )
+
+    # Same order as the update guard: writers down, then the restore point,
+    # then the filestore mark. A file Odoo wrote or deleted in between would
+    # otherwise be missing from, or orphaned in, the rewound state.
+    stop_update_blocking_roles(config)
+    try:
+        try:
+            _create_restore_point(config, name)
+        except Exception as ex:  # noqa: BLE001
+            abort(f"Could not set the restore point '{name}' ({ex}).")
+        filestore = create_update_filestore_mark(config, name) is not None
+    finally:
+        start_update_blocking_roles(config)
+
+    mark = {
+        "name": name,
+        "created": arrow.utcnow().isoformat(),
+        "backup_label": backup_label,
+        "filestore": filestore,
+    }
+    _write_marks(config, read_marks(config) + [mark])
+    return mark
+
+
+def drop_marks_after(config, name):
+    """Forget every mark set after ``name`` and remove its filestore mark.
+
+    After a restore to ``name`` postgres runs on a new timeline; restore
+    points set later on the old one can no longer be reached.
+    """
+    from . import lib_filestore
+
+    marks = read_marks(config)
+    names = [m["name"] for m in marks]
+    if name not in names:
+        return []
+    keep = marks[: names.index(name) + 1]
+    dropped = marks[len(keep) :]
+    db_dir = lib_filestore.db_filestore_dir(config)
+    for mark in dropped:
+        path = db_dir and lib_filestore.find_mark(db_dir, mark["name"])
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
+    _write_marks(config, keep)
+    return [m["name"] for m in dropped]
+
+
+def _remark_filestore(config, name):
+    """Take the filestore mark for ``name`` again after it was swapped in,
+    so the same mark can be jumped back to a second time."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        lib_filestore.create_mark(db_dir, name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not renew the filestore mark for '{name}' ({ex}); a "
+            "second jump back to it rewinds the DATABASE ONLY.",
+            fg="yellow",
+        )
+        return False
+    return True
+
+
+@pgbackrest.command(
+    name="mark",
+    help=(
+        "Mark the current state: a named restore point plus a hardlink mark "
+        "of the filestore. Rewind to it later with `odoo -f pgbackrest "
+        "restore --target-name NAME`. Web, cron and queue workers stop for "
+        "the few seconds this takes."
+    ),
+)
+@click.argument("name", required=False, default=None)
+@pass_config
+def pgbackrest_mark(config, name):
+    name = name or "mark_" + arrow.now().format("YYYYMMDDHHmmss")
+    mark = create_manual_mark(config, name)
+    # zCloud greps this exact line - keep its wording.
+    click.secho(f"pgBackRest mark set: {mark['name']}", fg="green")
+    if not mark["filestore"]:
+        click.secho(
+            "This mark rewinds the DATABASE ONLY - the filestore could not be "
+            "marked (see above).",
+            fg="red",
+        )
+
+
+@pgbackrest.command(
+    name="marks",
+    help="List the marks set with `odoo pgbackrest mark`, oldest first.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable.")
+@pass_config
+def pgbackrest_marks(config, as_json):
+    marks = read_marks(config)
+    if as_json:
+        click.echo(json.dumps(marks))
+        return
+    if not marks:
+        click.echo("No marks.")
+        return
+    for mark in marks:
+        scope = (
+            "database + filestore"
+            if mark.get("filestore")
+            else "database only"
+        )
+        click.echo(f"{mark['name']}  {mark.get('created', '?')}  {scope}")
 
 
 # --------------------------------------------------------------------------- #

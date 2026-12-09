@@ -35,6 +35,7 @@ safe: equal name means equal content.
 import contextlib
 import os
 import re
+import shutil
 from pathlib import Path
 
 import click
@@ -245,6 +246,125 @@ def materialize_from_common(db_dir, common_dir, store_fnames):
     return stats
 
 
+# --------------------------------------------------------------------------- #
+# Update marks
+#
+# The update guard rewinds the database to a named restore point when an update
+# fails. Attachments live outside the database, so without help the filestore
+# would stay on the post-update state: files the update deleted would be
+# missing, files it added would be orphaned. A mark is a hardlink copy of the
+# per-database directory taken right after the restore point. It costs only
+# directory entries (attachment files are content-addressed and never changed
+# in place), and swapping it back is two renames on the same filesystem.
+#
+# Layout, next to the database's own directory:
+#   .<db>.mark-<marker>     the state at the restore point
+#   .<db>.failed-<marker>   the state that was swapped out by a rollback,
+#                           kept for inspection until the next good update
+# The leading dot keeps both out of `filestore dedup`, which treats every
+# visible directory as a database.
+# --------------------------------------------------------------------------- #
+MARK_TAG = "mark-"
+FAILED_TAG = "failed-"
+
+
+def mark_path(db_dir, marker):
+    return db_dir.parent / f".{db_dir.name}.{MARK_TAG}{marker}"
+
+
+def failed_path(db_dir, marker):
+    return db_dir.parent / f".{db_dir.name}.{FAILED_TAG}{marker}"
+
+
+def find_mark(db_dir, marker):
+    """The mark for ``marker`` if it exists, else None."""
+    mark = mark_path(db_dir, marker)
+    return mark if mark.is_dir() else None
+
+
+def create_mark(db_dir, marker):
+    """Hardlink-copy ``db_dir`` to its mark for ``marker``; return the mark.
+
+    Built under a temporary name and renamed at the end, so an interrupted run
+    never leaves something that looks like a complete mark. Raises on any
+    failure, after removing the partial copy.
+    """
+    if db_dir.is_symlink():
+        raise RuntimeError(
+            f"{db_dir} is a symlink into a shared pool; a mark would only "
+            "copy the link. Run `odoo filestore unshare` first."
+        )
+    if not db_dir.is_dir():
+        raise FileNotFoundError(f"no filestore directory at {db_dir}")
+    mark = mark_path(db_dir, marker)
+    if mark.exists():
+        raise FileExistsError(f"{mark} already exists")
+    staging = mark.with_name(mark.name + ".tmp")
+    if staging.exists():
+        shutil.rmtree(staging)
+    try:
+        shutil.copytree(db_dir, staging, symlinks=True, copy_function=os.link)
+        staging.rename(mark)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return mark
+
+
+def restore_mark(db_dir, marker):
+    """Swap the mark for ``marker`` back in as ``db_dir``.
+
+    Returns None when there is no such mark - nothing is touched then.
+    Otherwise returns the path the current directory was moved to (or would
+    have been, if there was none). Odoo must not be running: for the length of
+    one rename there is no filestore at all.
+    """
+    mark = find_mark(db_dir, marker)
+    if mark is None:
+        return None
+    failed = failed_path(db_dir, marker)
+    if failed.exists() or failed.is_symlink():
+        shutil.rmtree(failed)
+    if db_dir.exists() or db_dir.is_symlink():
+        os.rename(db_dir, failed)
+    os.rename(mark, db_dir)
+    return failed
+
+
+def discard_marks(db_dir, marker_prefix=""):
+    """Remove the marks and every swapped-out directory of ``db_dir``.
+
+    With ``marker_prefix`` only marks whose marker starts with it go; the
+    others are kept. Swapped-out directories always go. Returns the removed
+    paths. Leaves other databases and unrelated hidden directories (e.g. an
+    interrupted `unshare`) alone.
+    """
+    parent = db_dir.parent
+    if not parent.is_dir():
+        return []
+    prefixes = (
+        f".{db_dir.name}.{MARK_TAG}{marker_prefix}",
+        f".{db_dir.name}.{FAILED_TAG}",
+    )
+    removed = []
+    for entry in sorted(parent.iterdir()):
+        if not entry.name.startswith(prefixes):
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        shutil.rmtree(entry)
+        removed.append(entry)
+    return removed
+
+
+def db_filestore_dir(config):
+    """Host path of this project's per-database filestore, or None."""
+    files_dir = _filestore_dir(config)
+    if not files_dir or not config.dbname:
+        return None
+    return files_dir / config.dbname
+
+
 def _filestore_dir(config):
     odoo_files = config.ODOO_FILES
     if not odoo_files:
@@ -293,6 +413,11 @@ def filestore():
 )
 @pass_config
 def dedup(config):
+    dedup_databases(config)
+
+
+def dedup_databases(config):
+    """Pool every database directory under the filestore into _common."""
     files_dir = _filestore_dir(config)
     if not files_dir or not files_dir.exists():
         click.secho(f"No filestore at {files_dir}", fg="red")
@@ -301,6 +426,9 @@ def dedup(config):
 
     for entry in sorted(files_dir.iterdir()):
         if entry.name == COMMON_DIR_NAME or not entry.is_dir():
+            continue
+        if entry.name.startswith("."):
+            # Update marks and staging directories, not databases.
             continue
         if entry.is_symlink():
             click.secho(

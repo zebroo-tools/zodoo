@@ -558,11 +558,27 @@ def _execute_sql(
             else:
                 return res
         except Exception:
-            conn.rollback()
+            # If the server dropped the connection during the statement,
+            # rollback() raises "connection already closed" and that error
+            # would replace the one that explains what went wrong.
+            if not conn.closed:
+                try:
+                    conn.rollback()
+                except Exception as rollback_ex:
+                    click.secho(
+                        f"Rollback failed after SQL error: {rollback_ex}",
+                        fg="yellow",
+                    )
             raise
         finally:
-            cr.close()
-            conn.close()
+            for cleanup in (cr.close, conn.close):
+                try:
+                    cleanup()
+                except Exception as cleanup_ex:
+                    click.secho(
+                        f"Closing the db connection failed: {cleanup_ex}",
+                        fg="yellow",
+                    )
     else:
         return _call_cr(connection)
 

@@ -18,6 +18,7 @@ from .tools import print_prod_env
 from .tools import _shell_complete_machines
 from .tools import _shell_complete_services
 from .tools import __rmtree
+from .consts import HANDOVER_STEPS
 
 
 @cli.group(
@@ -457,14 +458,40 @@ def rebuild(ctx, config, machines):
     is_flag=True,
     help="Restart all containers including postgres, proxy etc.",
 )
+@click.option(
+    "-Z",
+    "--zero-downtime",
+    is_flag=True,
+    help="Restart only the Odoo processes, without downtime: start a second "
+    "web process, switch the proxy to it, stop the old one, restart cron and "
+    "queue job workers. Same as `odoo handover`.",
+)
 @pass_config
 @click.pass_context
 @logged_command("restart")
 def restart(
-    ctx, config, machines, profile, force_recreate, no_recreate, restart_all
+    ctx,
+    config,
+    machines,
+    profile,
+    force_recreate,
+    no_recreate,
+    restart_all,
+    zero_downtime,
 ):
     ensure_project_name(config)
     from .lib_control_with_docker import restart as lib_restart
+
+    if zero_downtime:
+        if machines or restart_all or force_recreate:
+            abort(
+                "--zero-downtime restarts the Odoo processes inside the "
+                "running container; it cannot be combined with machines, "
+                "--all or --force-recreate."
+            )
+        from .lib_control_with_docker import handover as lib_handover
+
+        sys.exit(lib_handover(config, "all"))
 
     brutal = config.devmode
     lib_restart(
@@ -477,6 +504,35 @@ def restart(
         no_recreate=no_recreate,
         restart_all=restart_all,
     )
+
+
+@docker.command(
+    help="Swap the Odoo web process without downtime. A second web process "
+    "starts next to the running one and reads the current code; the proxy "
+    "switches to it once it answers; the old one finishes its open requests "
+    "and stops. STEP runs a single part: standby, scan-modules, switch, "
+    "retire, abort, status. Default: all (standby, switch, retire)."
+)
+@click.argument(
+    "step",
+    required=False,
+    default="all",
+    type=click.Choice(HANDOVER_STEPS),
+)
+@click.option(
+    "-m",
+    "--scan-modules",
+    is_flag=True,
+    help="With step all: update the Apps list (update_list) before the "
+    "switch, so new modules can be installed in the web UI right after.",
+)
+@pass_config
+@logged_command("handover")
+def handover(config, step, scan_modules):
+    ensure_project_name(config)
+    from .lib_control_with_docker import handover as lib_handover
+
+    sys.exit(lib_handover(config, step, scan_modules=scan_modules))
 
 
 @docker.command(help="Remove stopped containers.")

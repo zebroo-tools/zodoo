@@ -90,7 +90,9 @@ nothing about the files an instance already has.
 
 `dedup` walks each real per-database directory and replaces duplicate content
 with a hardlink into the pool. It skips directories that are still symlinks
-and tells you to run `unshare` first. The replacement goes through
+and tells you to run `unshare` first. Hidden directories (names starting with
+`.`) are not databases and are skipped too: the update guard and
+`odoo pgbackrest mark` keep their filestore marks there (see the pgBackRest page). The replacement goes through
 `os.replace()` on a temporary link, so a concurrently running Odoo never sees
 a missing file.
 

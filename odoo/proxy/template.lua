@@ -154,6 +154,27 @@ else
     end
 end
 
+-- Web handover (odoo/bin/supervisor.py): during and after a handover the
+-- odoo container serves on its ports + an offset. The supervisor writes
+-- that offset to /var/proxy_exchange/odoo_port_offset; it is read at most
+-- once per second (1s TTL in the shared dict). Not for odoo_debug, which
+-- always listens on the plain ports.
+if hostname ~= "odoo_debug" then
+    local offset = dict:get("odoo_port_offset")
+    if offset == nil then
+        offset = 0
+        local f = io.open("/var/proxy_exchange/odoo_port_offset", "r")
+        if f then
+            offset = tonumber(f:read("*l") or "") or 0
+            f:close()
+        end
+        dict:set("odoo_port_offset", offset, 1)
+    end
+    if offset ~= 0 then
+        port = tostring(tonumber(port) + offset)
+    end
+end
+
 -- If hostname is already a URL, just use it as-is
 if ip and ip ~= "" then
     ngx.var['backend'] = "http://" .. ip .. ":" .. port

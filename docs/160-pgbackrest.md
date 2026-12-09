@@ -480,6 +480,8 @@ odoo pgbackrest check                 # does the whole archiving path work?
 odoo pgbackrest restore               # interactive target picker
 odoo pgbackrest restore --target-time "2026-05-31 14:25:00"
 odoo pgbackrest restore --target-name pre_update_20260531120000
+odoo pgbackrest mark [NAME]           # mark the current state to jump back to
+odoo pgbackrest marks [--json]        # list those marks
 odoo pgbackrest expire                # normally unnecessary
 odoo pgbackrest switch-wal            # force a segment, e.g. to test archiving
 odoo pgbackrest timeline show         # what changed per WAL segment (see Change timeline)
@@ -549,6 +551,92 @@ can differ between the primary and the secondary store. Keep it above
 `protocol_timeout`, so that pgBackRest reports its own error first. It must be
 whole seconds greater than zero, like `restore_timeout`; anything else fails
 the area with "repo_verify_timeout … ungueltig" before anything is read.
+
+The bench runs pgBackRest with 4 parallel processes (`process-max=4`), for
+`repo-verify` as well as for the restore probe. Behind a link with high latency
+(a NAS behind a VPN, for example) that number, not the bandwidth, decides how
+long a run takes: every file is a request, and only 4 are in flight. On such a
+store one backup set took 499 s with 4 processes and 164 s with 16, reading the
+same 440 MB. Set `process_max` globally in the bench config or per area in
+`stanzas`. It must be a whole number from 1 to 999; anything else fails the area
+with "process_max … ungueltig" before pgBackRest starts. More processes mean
+more connections and more memory on the bench, so raise it only for stores
+where the latency is the limit.
+
+The restore probe reads from the restored cluster with `psql -U postgres`. A
+cluster that was created with `POSTGRES_USER=<name>` (official postgres image)
+has only that role and no `postgres`; the restore then works, but the probe
+fails with `role "postgres" does not exist` and "antwortet nach 300s nicht".
+For such an area set `db_user` in `stanzas`, e.g.
+`"stanzas": {"git": {"db_user": "gitea"}}`. Without it the probe stays with
+`postgres`. The value must be a non-empty role name without whitespace and not
+starting with `-`; anything else fails the area with "db_user … ungueltig"
+before anything is restored.
+
+When the limit runs out, the pgBackRest container is stopped, not only the
+`docker` client that started it. Every container of a `repo-verify` run has a
+fixed name, `repo-verify-<area>-<run id>-<n>`; on a timeout (or Ctrl-C) it gets
+`docker stop`, and `docker kill` if that does not work. The area fails with
+"Zeitlimit … erreicht, verify abgebrochen, Pruefcontainer gestoppt". If the
+container cannot be stopped, the error says "NICHT sicher gestoppt" and the
+proof file carries `cleanup_error` with docker's reason, which the backup
+metrics alarm on. Before this, a timed-out container kept reading — and kept
+its memory — for more than an hour after the area had been given up.
+
+Without `--stanza`, `repo-verify` checks the areas one after the other. The
+proof file and the console line of each area are written as soon as that area
+ends, before the next area starts — the same applies to `verify
+--bench-config`. A failed or timed-out area therefore reaches the monitoring
+right away, not only when all areas behind it have finished. `checked_at` and
+`seconds` in the file tell when the area itself ran.
+
+#### Incremental `repo-verify` for stores that only grow
+
+By default `repo-verify` reads the **whole** store on every run. On a store
+that never deletes anything (object lock, write-once) behind a slow link, that
+run gets longer every week until it no longer fits into the night — raising
+`repo_verify_timeout` only postpones that. For such a store set in the bench
+config, globally or per area in `stanzas`:
+
+```json
+"repo_verify_mode": "incremental",
+"repo_verify_state": "/var/lib/pgbr-bench/repo-verify-state.json"
+```
+
+Then each run:
+
+1. reads the backup labels with `pgbackrest info`,
+2. runs `pgbackrest verify --set <label>` for every set that has **never
+   passed** — that reads the set's own files, the files it references in older
+   sets and the WAL it needs to become consistent,
+3. remembers a set in the state file **right after it passed**. A failed set
+   is read again next time; when `repo_verify_timeout` runs out, the run fails
+   with the open sets listed, and the next run continues where it stopped,
+4. lists the WAL archive (`pgbackrest repo-ls`) and builds the WAL ranges from
+   the file names, by the same rules as `verify` (a new timeline starts a new
+   range, a segment stored twice is a defect and counts as missing). Only
+   finished WAL files count: a `*.pgbackrest.tmp` left behind by an
+   interrupted upload is ignored, as `verify` does. So `wal_gaps` and
+   `wal_gaps_after_backup` keep their meaning.
+
+The result carries `mode`, `sets_verified`, `sets_failed`, `sets_open` and
+`sets_total` in addition. One state file can hold all areas and stores; sets
+that have expired drop out of it. An unreadable state file fails the run
+instead of quietly starting over.
+
+What the incremental mode does **not** cover: bytes that already passed once
+are not read again, and WAL between backup sets is only checked for presence,
+not for its checksum. Bit rot in old objects is then the job of the storage
+itself (e.g. a regular ZFS scrub). Keep the full mode wherever a weekly full
+read still fits.
+
+The first incremental run starts with an empty state and reads every set, so
+it takes as long as a full run. Run it by hand once (it can be split over
+several nights, as progress is kept) before the scheduled run relies on it.
+
+`repo_verify_mode` must be `full` or `incremental`, and `wal_segment_size`
+(bytes, only needed for clusters not using 16 MiB segments) a power of two;
+anything else fails the area before anything is read.
 
 A hard abort — SIGKILL, the OOM killer, a reboot — skips the cleanup and leaves
 no note. So every probe first looks for `verify_*` volumes older than 12 hours
@@ -862,6 +950,87 @@ entries do not collide and keep their names.
 first, and offers to rewind to it if the update fails. The marker's WAL segment
 is switched and verified as archived before the update starts — an unarchived
 marker cannot be recovered to.
+
+```text
+pgBackRest update safepoint set: pre_update_20261130120000
+Filestore mark set: <ODOO_FILES>/filestore/.<db>.mark-pre_update_20261130120000
+```
+
+### The filestore goes back too
+
+Attachments live outside the database. Rewinding only the database would leave
+the filestore on the post-update state: files the update removed are missing,
+files it added are orphaned. So right after the restore point the guard takes a
+**filestore mark** — a hardlink copy of `filestore/<db>` next to it. Attachment
+files are named after their content and never changed in place, so the mark
+costs directory entries only, no data, and is done in about a second even for
+large filestores.
+
+`odoo pgbackrest restore --target-name <marker>` — interactive after a failed
+update, or non-interactive as `odoo -f pgbackrest restore --target-name
+<marker>` — swaps the mark back in once the database restore has succeeded and
+before Odoo starts again. Restores by `--target-time` or to a backup leave the
+filestore alone.
+
+| Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                          |
+| ---------------------------------------- | --------------------------------------------- | -------------------------------- |
+| `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update (update guard markers only, see below) |
+| `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update |
+
+If the mark cannot be taken (no host-side filestore, a legacy `<db> ->
+_common` symlink — run `odoo filestore unshare` —, a filesystem without
+hardlinks), the update still runs and says so; a later rollback then rewinds
+the database only and prints `FILESTORE NOT REWOUND` in red.
+
+This includes projects on the standard image (`ODOO_STANDARD_IMAGE=1`): their
+filestore lives in the named volume `odoo-standard-data`, which the host CLI
+cannot reach, so there the guard protects the database only.
+
+## Marks set by hand
+
+The same safety net on demand, for instance before a data import or a
+configuration change on a stage or production instance:
+
+```bash
+odoo pgbackrest mark before_import    # name optional, default mark_<timestamp>
+odoo pgbackrest marks                 # oldest first; --json for scripts
+odoo -f pgbackrest restore --target-name before_import
+```
+
+`mark` stops web, cron and queue workers for a few seconds, sets a named
+restore point (switched and checked as archived, like the update guard), takes
+a filestore mark and starts the workers again. It prints
+
+```text
+pgBackRest mark set: before_import
+```
+
+and, if the filestore could not be marked, a red `DATABASE ONLY` line — the
+same cases as above, including every project on the standard image.
+
+Names are 1–63 characters of letters, digits, `_` and `-`. The prefix
+`pre_update_` belongs to the update guard and is refused. A mark needs at
+least one backup in the repository; without one there is nothing to recover
+from.
+
+The marks are recorded in `<HOST_RUN_DIR>/pgbackrest/marks.json`, together
+with the label of the newest backup at that moment. A restore to a mark starts
+from that backup — pgbackrest would otherwise pick the newest one, which for
+an older mark lies after the restore point.
+
+What to know before jumping back:
+
+- **Everything after the mark is gone**, in the database and in the filestore.
+  The replaced filestore stays as `.<db>.failed-<name>` until the next
+  successful update.
+- **Later marks are dropped.** After the restore postgres runs on a new
+  timeline; restore points set later on the old one cannot be reached any
+  more. zodoo removes them from the list and says so in yellow.
+- **The mark itself stays.** Its filestore mark is taken again after the swap,
+  so the same mark can be jumped back to a second time.
+- Marks set by hand are **not** removed by a successful update. They cost
+  directory entries only, but they keep files alive that the instance has
+  deleted since.
 
 ## Migrating from barman
 

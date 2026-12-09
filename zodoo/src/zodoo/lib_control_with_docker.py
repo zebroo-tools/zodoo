@@ -612,6 +612,35 @@ def _supervisor_action_role(config, action, role):
         return False
 
 
+def handover(config, step="all", scan_modules=False):
+    """Swap the web process without downtime (see odoo/bin/supervisor.py).
+
+    `all` runs standby → [scan-modules] → switch → retire inside the
+    container; the single steps let a caller stop in between. Returns the
+    exit code of the in-container supervisor client.
+    """
+    from .consts import HANDOVER_STEPS
+
+    if step not in HANDOVER_STEPS:
+        abort(f"unknown handover step {step!r}")
+    if not _has_in_container_supervisor(config):
+        abort("Web handover needs the in-container supervisor (Odoo >= 14).")
+    if not _is_container_running(config, "odoo"):
+        abort(f"Container {config.project_name}_odoo is not running.")
+    verb = "handover" if step == "all" else step
+    cmd = [
+        "docker",
+        "exec",
+        f"{config.project_name}_odoo",
+        "/opt/venv/bin/python",
+        "/odoolib/supervisor.py",
+        verb,
+    ]
+    if step == "all" and scan_modules:
+        cmd.append("scan-modules")
+    return subprocess.call(cmd)
+
+
 def _supervisor_restart_role(config, role):
     return _supervisor_action_role(config, "restart", role)
 

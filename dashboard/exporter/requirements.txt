@@ -1,2 +1,2 @@
-prometheus-client==0.21.1
-psycopg2-binary==2.9.10
+prometheus-client==0.26.0
+psycopg2-binary==2.9.13
