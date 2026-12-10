@@ -47,6 +47,11 @@ CRONJOB_PGBACKREST_INCR=$PGBR_INCR_CRON $JOB_PGBACKREST_INCR
 JOB_PGBACKREST_CHECK=odoo pgbackrest check --record
 CRONJOB_PGBACKREST_CHECK=17 * * * * $JOB_PGBACKREST_CHECK
 
+# Change statistics per archived WAL segment (PITR timeline in the portal).
+# Cleared by pgbackrest/__after_settings.py unless PGBR_TIMELINE=1.
+JOB_PGBACKREST_TIMELINE=odoo pgbackrest timeline update
+CRONJOB_PGBACKREST_TIMELINE=$PGBR_TIMELINE_CRON $JOB_PGBACKREST_TIMELINE
+
 # Taegliches verschluesseltes Offsite-Backup (restic). No-op solange
 # RUN_OFFSITE=0 - der Befehl steigt dann still aus, damit Projekte ohne
 # Offsite-Ziel nicht jede Nacht einen Cron-Fehler melden. Laeuft nach dem

@@ -1,0 +1,3 @@
+type: feature
+description: "Neuer Befehl `odoo pgbackrest timeline`: Änderungsstatistik je WAL-Segment (Tabellen, Zeilen je Art) als Grundlage für die PITR-Zeitleiste; Cron per PGBR_TIMELINE=1. Dazu `timeline jump --target-time …` bzw. `--return-point …`: setzt vor dem Rücksprung automatisch einen Rückkehrpunkt und stellt dann per pgBackRest auf den gewählten Zeitpunkt wieder her."
+breaking: false

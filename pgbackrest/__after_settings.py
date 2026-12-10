@@ -56,6 +56,7 @@ def after_settings(settings, config):
             "CRONJOB_PGBACKREST_INCR",
             "CRONJOB_PGBACKREST_CHECK",
             "CRONJOB_PGBACKREST_POLICY",
+            "CRONJOB_PGBACKREST_TIMELINE",
         ):
             settings[key] = ""
     elif not (settings.get("PGBR_INCR_CRON") or "").strip():
@@ -71,6 +72,15 @@ def after_settings(settings, config):
     # angemeldet wurden, haben keinen Token.
     if not (settings.get("PGBR_RETENTION_TOKEN") or "").strip():
         settings["CRONJOB_PGBACKREST_POLICY"] = ""
+
+    # The timeline statistics are opt-in (booked PITR). Clearing the job
+    # instead of letting the command return early keeps the cron log free of
+    # a no-op every five minutes.
+    if (
+        not _truthy(settings.get("PGBR_TIMELINE", "0"))
+        or not (settings.get("PGBR_TIMELINE_CRON") or "").strip()
+    ):
+        settings["CRONJOB_PGBACKREST_TIMELINE"] = ""
 
     # Bei BACKUP_FROM=repo-host sichert und raeumt der Backup-Server auf -
     # dann muss ER die Aufbewahrung kennen. Mit einem verschluesselten
