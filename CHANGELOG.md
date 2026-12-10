@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.26.0
+
+- **Feature**: Neuer Befehl `odoo pgbackrest timeline`: Änderungsstatistik je WAL-Segment (Tabellen, Zeilen je Art) als Grundlage für die PITR-Zeitleiste; Cron per PGBR_TIMELINE=1. Dazu `timeline jump --target-time …` bzw. `--return-point …`: setzt vor dem Rücksprung automatisch einen Rückkehrpunkt und stellt dann per pgBackRest auf den gewählten Zeitpunkt wieder her.
+
+
 ## 12.25.1
 
 - **Fix**: proxy: cronjobs/queuejobs/update roles no longer inherit the proxy_config labels of the odoo service - with DEVMODE=0 nginx failed with duplicate location "/"
