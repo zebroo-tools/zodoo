@@ -353,6 +353,45 @@ def test_incremental_runs(machine):
     assert again == seg
 
 
+def test_update_only_reads_and_writes_locally(machine, monkeypatch):
+    """The cron run must not add WAL and must keep its results on the machine.
+
+    No archive_timeout, no pg_switch_wal, no restore point, no write to the
+    database: every statement of an update is a SELECT, and every file it
+    writes lies below the run directory of the project.
+    """
+    import zodoo.tools as tools
+
+    def no_direct_sql(*_args, **_kwargs):
+        raise AssertionError("update must only use _query/_last_archived")
+
+    monkeypatch.setattr(tools, "_execute_sql", no_direct_sql)
+    statements = []
+    query = tl._query
+
+    def recording_query(config, sql):
+        statements.append(sql)
+        return query(config, sql)
+
+    monkeypatch.setattr(tl, "_query", recording_query)
+    quiet = lambda _m: None  # noqa: E731
+    tl.run_update(machine["config"], 32, out=quiet)
+    machine["last"] = "000000010000000000000001"
+    assert tl.run_update(machine["config"], 32, out=quiet) == 1
+
+    assert statements
+    for sql in statements:
+        assert sql.lstrip().upper().startswith("SELECT"), sql
+        assert "PG_SWITCH_WAL" not in sql.upper(), sql
+        assert "RESTORE_POINT" not in sql.upper(), sql
+
+    run_dir = Path(machine["config"].dirs["run"])
+    written = [p for p in run_dir.rglob("*") if p.is_file()]
+    assert written
+    for path in written:
+        assert machine["dir"] in path.parents, path
+
+
 def test_new_timeline_after_restore_is_a_gap(machine):
     quiet = lambda _m: None  # noqa: E731
     tl.run_update(machine["config"], 32, out=quiet)
