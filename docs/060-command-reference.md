@@ -332,6 +332,20 @@ Backup the Odoo filestore.
 
 Backup database + filestore in one archive.
 
+### `odoo backup show-dumps`
+
+List the files in `DUMPS_PATH`, newest first, with age and size. Shows the
+newest 5 by default; `-n 0` shows all.
+
+`--json` prints the same list machine-readable, one object per file:
+`name`, `path` (absolute), `size` (bytes), `mtime` (ISO 8601) and
+`age_seconds`. Only regular files are listed; folders and symlinks are skipped.
+
+```bash
+odoo backup show-dumps                # table, newest 5
+odoo backup show-dumps -n 0 --json    # all files as JSON
+```
+
 ### `odoo restore odoo-db [path]`
 
 Restore the database. Shows an interactive file picker if no path is given.
