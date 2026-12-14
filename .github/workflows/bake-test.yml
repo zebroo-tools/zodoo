@@ -76,7 +76,15 @@ jobs:
           # Short prefix: the postgres socket lands below this home and
           # Unix socket paths are limited to 107 bytes.
           job_home=$(mktemp -d "$RUNNER_TEMP/h.XXXXXX")
-          mkdir -p "$job_home/.local/bin" "$job_home/pipx" "$job_home/tmp" "$job_home/.docker"
+          mkdir -p "$job_home/.local/bin" "$job_home/pipx" "$job_home/tmp" "$job_home/.docker" "$job_home/.odoo"
+          # The runners on one host each have their own docker service, but
+          # published ports land on the shared host. `odoo setup next-port`
+          # only sees the settings in this job home, so two jobs at once both
+          # started at 2001 and one failed with "port is already allocated".
+          # Seed a per-runner start port; next-port counts up from the
+          # highest port it finds in ~/.odoo/settings.*.
+          port_base=$(( 20000 + $(printf %s "$RUNNER_NAME" | cksum | cut -d' ' -f1) % 200 * 100 ))
+          echo "PROXY_PORT=$port_base" > "$job_home/.odoo/settings.ci-port-base"
           {
             echo "ZEBROO_JOB_HOME=$job_home"
             echo "HOME=$job_home"
