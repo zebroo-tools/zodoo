@@ -5,6 +5,17 @@ RUN . /opt/container_settings && env | grep '^APT_OPTIONS=' | cut -d= -f2- > /et
 RUN . /opt/container_settings && env | grep '^PIP_OPTIONS=' | cut -d= -f2- > /etc/pip_options
 RUN . /opt/container_settings && env | grep '^PIP_OPTIONS_NO_BUILDISOLATION=' | cut -d= -f2- > /etc/pip_options_no_buildisolation
 
+# Same for the pypi cache: pip retries an unreachable --extra-index-url
+# with --retries 20 / --timeout 120 on every package, so a dead cache stalls
+# a build for hours. If the cache does not answer, pip goes to pypi.org only.
+RUN . /opt/container_settings && if [ -n "$PIP_PROXY_IP" ] && [ "$PIP_PROXY_IP" != "ignore" ] && \
+      ! timeout 3 bash -c "exec 3<>/dev/tcp/${PIP_PROXY_IP%:*}/${PIP_PROXY_IP##*:}" 2>/dev/null; then \
+      echo "pip cache ${PIP_PROXY_IP} does not answer, pip downloads from pypi.org directly"; \
+      for f in /etc/pip_options /etc/pip_options_no_buildisolation; do \
+        sed -e "s|--extra-index-url http://${PIP_PROXY_IP}/index||" -e "s|--trusted-host ${PIP_PROXY_IP}||" "$f" > "$f.new" && mv "$f.new" "$f"; \
+      done; \
+    fi
+
 # The apt cache only speeds builds up; a dead or unreachable cache must not
 # break them. Instead of a fixed proxy, apt asks zodoo-apt-proxy once per
 # host on every apt run (so a cached layer never pins a dead proxy): it

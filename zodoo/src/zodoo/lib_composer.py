@@ -533,8 +533,9 @@ def _tweak_config(ODOO_VERSION, config):
     # Use the local pip proxy as an `--extra-index-url` rather than the
     # primary `--index-url`: pip still queries it (so cached packages
     # come straight from the proxy when available) but pypi.org remains
-    # the default index. Builds keep working when the proxy is
-    # unreachable instead of stalling on 20-retry-by-120s timeouts.
+    # the default index. pip alone would still retry a dead extra index
+    # 20 times per package; common_snippets/apt_proxy drops it from
+    # /etc/pip_options when the cache does not answer during the build.
     # NOTE: with --extra-index-url pip picks the highest version across BOTH
     # indexes. This is only safe when the proxy is a pull-through pypi cache
     # (identical versions). If it ever hosts private packages with higher
