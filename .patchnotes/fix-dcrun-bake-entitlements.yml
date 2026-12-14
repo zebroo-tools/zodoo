@@ -1,0 +1,3 @@
+type: fix
+description: "docker compose run/exec get BUILDX_BAKE_ENTITLEMENTS_FS=0 in their process env, so restore/neutralize no longer fails when compose builds a missing image through bake"
+breaking: false

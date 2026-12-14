@@ -1,0 +1,1 @@
+Restoring a dump on a fresh branch no longer fails in `odoo-bin neutralize` with "additional privileges requested: pass --allow=fs.read=…". `docker compose run`/`exec` now get `BUILDX_BAKE_ENTITLEMENTS_FS=0` in their own environment, so an image that compose builds on the fly through `buildx bake` no longer stops the restore.
