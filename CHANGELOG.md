@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.26.1
+
+- **Fix**: A dead apt cache no longer breaks builds: apt in the build checks on every run whether APT_PROXY_IP answers and downloads directly otherwise. The apt and pypi cache containers now run with restart policy unless-stopped (existing ones are switched over on the next odoo build). Takes effect after odoo reload.
+- **Fix**: docker compose run/exec get BUILDX_BAKE_ENTITLEMENTS_FS=0 in their process env, so restore/neutralize no longer fails when compose builds a missing image through bake
+- **Fix**: A dead pypi cache no longer stalls builds for hours: when PIP_PROXY_IP does not answer during the build, pip installs from pypi.org only instead of retrying the cache 20 times per package. Takes effect after odoo reload.
+
+
 ## 12.26.0
 
 - **Feature**: Neuer Befehl `odoo pgbackrest timeline`: Änderungsstatistik je WAL-Segment (Tabellen, Zeilen je Art) als Grundlage für die PITR-Zeitleiste; Cron per PGBR_TIMELINE=1. Dazu `timeline jump --target-time …` bzw. `--return-point …`: setzt vor dem Rücksprung automatisch einen Rückkehrpunkt und stellt dann per pgBackRest auf den gewählten Zeitpunkt wieder her.
