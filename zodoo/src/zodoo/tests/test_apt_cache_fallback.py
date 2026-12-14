@@ -140,3 +140,63 @@ def test_running_cache_container_gets_the_restart_policy():
         "squid-deb-proxy",
     ] in calls
     assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def _pip_probe_command():
+    """The shell command of the RUN that drops a dead pypi cache."""
+    lines = remove_comments_not_snippets(SNIPPET.read_text().splitlines())
+    text = "\n".join(lines).replace("\\\n", " ")
+    runs = [
+        line[len("RUN ") :]
+        for line in text.splitlines()
+        if line.startswith("RUN ") and "PIP_PROXY_IP" in line
+    ]
+    assert len(runs) == 1, runs
+    return runs[0]
+
+
+def _setup_pip(tmp_path, pip_proxy_ip):
+    settings = tmp_path / "container_settings"
+    settings.write_text(f'export PIP_PROXY_IP="{pip_proxy_ip}"\n')
+    options = (
+        "--no-cache-dir --no-build-isolation --retries 20 --timeout 120 "
+        f" --extra-index-url http://{pip_proxy_ip}/index "
+        f"--trusted-host {pip_proxy_ip} "
+    )
+    files = [tmp_path / "pip_options", tmp_path / "pip_options_nbi"]
+    for path in files:
+        path.write_text(options)
+    cmd = (
+        _pip_probe_command()
+        .replace("/opt/container_settings", str(settings))
+        .replace("/etc/pip_options_no_buildisolation", str(files[1]))
+        .replace("/etc/pip_options", str(files[0]))
+    )
+    subprocess.run(["sh", "-c", cmd], check=True, capture_output=True)
+    return [path.read_text() for path in files]
+
+
+@pytest.mark.skipif(
+    not (shutil.which("bash") and shutil.which("timeout")),
+    reason="needs bash and timeout like the Debian build images",
+)
+def test_pip_drops_the_cache_when_it_does_not_answer(tmp_path):
+    proxy = f"127.0.0.1:{_free_port()}"
+    for options in _setup_pip(tmp_path, proxy):
+        # pip retries a dead extra index 20 times per package.
+        assert proxy not in options
+        assert "--retries 20" in options
+
+
+@pytest.mark.skipif(
+    not (shutil.which("bash") and shutil.which("timeout")),
+    reason="needs bash and timeout like the Debian build images",
+)
+def test_pip_keeps_the_cache_when_it_answers(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        proxy = "127.0.0.1:%d" % sock.getsockname()[1]
+        for options in _setup_pip(tmp_path, proxy):
+            assert f"--extra-index-url http://{proxy}/index" in options
+            assert f"--trusted-host {proxy}" in options
