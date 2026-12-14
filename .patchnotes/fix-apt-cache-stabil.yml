@@ -1,0 +1,3 @@
+type: fix
+description: "A dead apt cache no longer breaks builds: apt in the build checks on every run whether APT_PROXY_IP answers and downloads directly otherwise. The apt and pypi cache containers now run with restart policy unless-stopped (existing ones are switched over on the next odoo build). Takes effect after odoo reload."
+breaking: false

@@ -1905,12 +1905,11 @@ def test_a_broken_build_accelerator_only_warns():
     assert "docker build failed" in meldungen, "der Grund muss dastehen"
 
 
-def test_a_broken_apt_cache_says_the_build_will_fail():
-    """Der apt-Proxy steht schon in der buildsettings.env.
+def test_a_broken_apt_cache_says_apt_goes_direct():
+    """apt in the build skips a cache that does not answer.
 
-    Faellt der Cache aus, geht apt-get trotzdem auf ihn und scheitert. Die
-    Warnung darf deshalb nicht "nur langsamer" versprechen, sondern muss den
-    Ausweg nennen.
+    The warning must say so (and not promise a failing build), and still
+    name the way to turn the cache off for good.
     """
     from zodoo import lib_control
 
@@ -1932,7 +1931,8 @@ def test_a_broken_apt_cache_says_the_build_will_fail():
         )
 
     meldungen = " ".join(str(c) for c in fake_click.secho.call_args_list)
-    assert "only gets slower" not in meldungen
+    assert "fails while the cache is down" not in meldungen
+    assert "downloads directly" in meldungen
     assert "APT_PROXY_IP=10.0.0.1" in meldungen
     assert "APT_PROXY_IP=ignore" in meldungen
     assert "see the error above" in meldungen, "statt nur (1)"

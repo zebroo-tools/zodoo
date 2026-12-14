@@ -5,8 +5,15 @@ RUN . /opt/container_settings && env | grep '^APT_OPTIONS=' | cut -d= -f2- > /et
 RUN . /opt/container_settings && env | grep '^PIP_OPTIONS=' | cut -d= -f2- > /etc/pip_options
 RUN . /opt/container_settings && env | grep '^PIP_OPTIONS_NO_BUILDISOLATION=' | cut -d= -f2- > /etc/pip_options_no_buildisolation
 
-RUN . /opt/container_settings && ( if [ -n "$APT_PROXY_IP" ] && [ "$APT_PROXY_IP" != "ignore" ]; then \
-      echo "Acquire::http::Proxy \"http://${APT_PROXY_IP}\";" > /etc/apt/apt.conf.d/01proxy; \
+# The apt cache only speeds builds up; a dead or unreachable cache must not
+# break them. Instead of a fixed proxy, apt asks zodoo-apt-proxy once per
+# host on every apt run (so a cached layer never pins a dead proxy): it
+# answers with the cache if its port accepts a connection, else DIRECT.
+RUN . /opt/container_settings && rm -f /etc/apt/apt.conf.d/01proxy && ( if [ -n "$APT_PROXY_IP" ] && [ "$APT_PROXY_IP" != "ignore" ]; then \
+      printf '#!/bin/bash\nif timeout 3 bash -c "exec 3<>/dev/tcp/%s/%s" 2>/dev/null; then echo "http://%s:%s"; else echo DIRECT; fi\n' \
+        "${APT_PROXY_IP%:*}" "${APT_PROXY_IP##*:}" "${APT_PROXY_IP%:*}" "${APT_PROXY_IP##*:}" > /usr/local/bin/zodoo-apt-proxy && \
+      chmod 755 /usr/local/bin/zodoo-apt-proxy && \
+      echo 'Acquire::http::Proxy-Auto-Detect "/usr/local/bin/zodoo-apt-proxy";' > /etc/apt/apt.conf.d/01proxy; \
     fi )
 RUN apt-get $(cat /etc/apt_options) update
 
