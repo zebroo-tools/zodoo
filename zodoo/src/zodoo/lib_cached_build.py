@@ -13,6 +13,7 @@ APT_CACHER_CONTAINER_NAME = "squid-deb-proxy"
 APT_VOLNAME = APT_CACHER_CONTAINER_NAME + "-data"
 PROXPI_CONTAINER_NAME = "proxpi-cacher"
 PROXPI_VOLNAME = PROXPI_CONTAINER_NAME + "-data"
+RESTART_POLICY = "unless-stopped"
 
 
 @cli.group(cls=AliasedGroup)
@@ -147,6 +148,10 @@ def start_container(
             container_name,
             "--network",
             network,
+            # The caches must come back after a docker daemon restart or a
+            # crash; with the default policy "no" they stayed down for days.
+            "--restart",
+            RESTART_POLICY,
             "-p",
             port_mapping,
         ]
@@ -222,6 +227,14 @@ def start_container(
         rm(container_name)
 
     running_container = find_container(container_name, all=False)
+    if running_container:
+        # Containers created by older versions run with restart policy
+        # "no"; switch them over without recreating them.
+        subprocess.run(
+            ["docker", "update", "--restart", RESTART_POLICY, container_name],
+            capture_output=True,
+            text=True,
+        )
     if not running_container and not config.NO_START_APT_PROXY:
         click.secho(
             f"Did not find running container {container_name}.", fg="yellow"

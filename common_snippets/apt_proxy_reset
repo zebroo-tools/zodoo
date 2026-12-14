@@ -5,7 +5,7 @@
 # consuming layer re-applies its own APT_PROXY_IP via the apt_proxy snippet
 # (see common.docker / Dockerfile.base) before running apt/pip. If no proxy
 # is configured there, apt/pip simply go direct.
-RUN rm -f /etc/apt/apt.conf.d/01proxy
+RUN rm -f /etc/apt/apt.conf.d/01proxy /usr/local/bin/zodoo-apt-proxy
 RUN if [ -f /opt/container_settings ]; then \
         sed -i \
             -e 's|^export APT_PROXY_IP=.*|export APT_PROXY_IP=""|' \
