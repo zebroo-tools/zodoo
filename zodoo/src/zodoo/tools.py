@@ -874,6 +874,18 @@ def _set_default_envs(env):
     return env
 
 
+def _compose_process_env():
+    """Environment for the `docker compose` process itself.
+
+    The env given to `__dcrun`/`__dcexec` is meant for the container and goes
+    in as `-e` flags. Compose also reads variables from its own environment,
+    most of all BUILDX_BAKE_ENTITLEMENTS_FS: when `run`/`exec` builds a missing
+    image through bake, only the process env decides whether bake fails with
+    "additional privileges requested". So pass the defaults here too.
+    """
+    return _merge_env_dict(_set_default_envs({}))
+
+
 def __dc(config, cmd, env={}, profile="auto"):
     ensure_project_name(config)
     c = __get_cmd(config, profile=profile) + cmd
@@ -917,9 +929,9 @@ def __dcexec(config, cmd, interactive=True, env=None, user=None):
             c += ["-e", f"{k}={v}"]
     c += cmd
     if interactive:
-        subprocess.call(c)
+        subprocess.call(c, env=_compose_process_env())
     else:
-        return subprocess.run(c, check=True)
+        return subprocess.run(c, check=True, env=_compose_process_env())
 
 
 def __dcrun(
@@ -958,7 +970,9 @@ def __dcrun(
             cmd.insert(len(cmd) - 2, "-T")
         else:
             optional_params["stdin"] = sys.stdin
-        return subprocess.run(cmd, check=True, **optional_params)
+        return subprocess.run(
+            cmd, check=True, env=_compose_process_env(), **optional_params
+        )
     else:
         if returncode or returnproc:
             process = subprocess.Popen(
@@ -966,6 +980,7 @@ def __dcrun(
                 stdout=PIPE,
                 stderr=STDOUT,
                 close_fds=True,
+                env=_compose_process_env(),
             )
             output = ""
             for line in iter(process.stdout.readline, b""):
@@ -986,7 +1001,9 @@ def __dcrun(
             if pass_stdin:
                 optional_params["input"] = pass_stdin
                 optional_params["universal_newlines"] = True
-            return subprocess.check_output(cmd, **optional_params)
+            return subprocess.check_output(
+                cmd, env=_compose_process_env(), **optional_params
+            )
 
 
 def _askcontinue(config, msg=None):
