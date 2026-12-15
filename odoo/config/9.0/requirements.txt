@@ -45,7 +45,7 @@ caldav==0.5.0
 configobj==5.0.6
 unidecode==0.4.20
 requests_ntlm==1.0.0
-Weasyprint==0.42
+Weasyprint==70.0
 phonenumbers==7.7.5
 pydub==0.16.6
 arrow==0.10.0
