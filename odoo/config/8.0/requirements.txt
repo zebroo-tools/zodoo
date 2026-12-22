@@ -5,7 +5,7 @@ requests==2.6.0
 qrcode==5.3
 requests_ntlm==1.0.0
 hubarcode==1.0.0
-pillow==3.4.2
+pillow==13.0.0
 Weasyprint==0.42
 pybarcode==0.7
 xlwt==1.1.2
