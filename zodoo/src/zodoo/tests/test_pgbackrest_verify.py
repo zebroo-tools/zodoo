@@ -1422,8 +1422,8 @@ def _fake_docker_mit_info(monkeypatch, ausgabe, info):
 def test_oldest_backup_start_per_archive_id():
     starts = lp._oldest_backup_starts(json.loads(INFO_MIT_SICHERUNGEN))
     assert starts == {
-        "16-1": "000000010000000000000003",
-        "17-2": "000000020000000000000025",
+        ("16-1", "00000001"): "000000010000000000000003",
+        ("17-2", "00000002"): "000000020000000000000025",
     }
     assert lp._oldest_backup_starts([]) == {}
 
@@ -1432,11 +1432,23 @@ def test_only_gaps_after_the_oldest_backup_count():
     """Eine Luecke vor der aeltesten Sicherung ist normal, danach nicht."""
     _, _, bereiche = lp._read_verify_output(OUTPUT_WITH_GAPS, "kunde-a")
     zaehle = lp._wal_gaps_after_backup
-    assert zaehle(bereiche, {"17-1": "000000020000000000000014"}) == 2
-    assert zaehle(bereiche, {"17-1": "000000020000000000000025"}) == 1
-    assert zaehle(bereiche, {"17-1": "000000020000000000000030"}) == 0
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000014"})
+        == 2
+    )
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000025"})
+        == 1
+    )
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000030"})
+        == 0
+    )
     # archiveId ohne Sicherung (Rest vor einem Upgrade): zaehlt nicht.
-    assert zaehle(bereiche, {"18-2": "000000020000000000000014"}) == 0
+    assert (
+        zaehle(bereiche, {("18-2", "00000002"): "000000020000000000000014"})
+        == 0
+    )
 
 
 def test_the_result_carries_the_gaps_after_the_oldest_backup(monkeypatch):
@@ -1479,6 +1491,159 @@ def test_no_gaps_needs_no_info_call(monkeypatch):
     e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
     assert e["wal_gaps_after_backup"] == 0
     assert "wal_gaps_note" not in e
+
+
+# The archive of a real false alarm: timeline 1 is complete and carries every
+# backup, timeline 2 is a side branch (e.g. a restored copy that archived a
+# few segments into the same repository) running parallel to it.
+SIDE_BRANCH = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000D900000010, wal stop: 00000001000000DA00000020
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000002000000D900000089, wal stop: 00000002000000D900000092
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+
+# The same, but one segment (...DA00000005) is missing on timeline 1.
+SIDE_BRANCH_AND_GAP = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000D900000010, wal stop: 00000001000000DA00000004
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000DA00000006, wal stop: 00000001000000DA00000020
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000002000000D900000089, wal stop: 00000002000000D900000092
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+
+THE_SWITCH = [
+    {
+        "archive": "17-1",
+        "timeline": "00000002",
+        "von": "00000002000000D900000089",
+        "bis": "00000002000000D900000092",
+    }
+]
+
+
+def _info_with_starts(*starts):
+    return json.dumps(
+        [
+            {
+                "db": [{"id": 1, "version": "17"}],
+                "backup": [
+                    {"database": {"id": 1}, "archive": {"start": s}}
+                    for s in starts
+                ],
+            }
+        ]
+    )
+
+
+def test_a_side_branch_is_a_timeline_switch_and_not_a_gap(monkeypatch):
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts(
+            "00000001000000D900000010", "00000001000000DA00000015"
+        ),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["result"] == "passed"
+    assert e["wal_gaps"] == 0
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == THE_SWITCH
+    assert "wal_gaps_note" not in e
+
+
+def test_a_real_gap_beside_a_side_branch_still_counts(monkeypatch):
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH_AND_GAP,
+        _info_with_starts("00000001000000D900000010"),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+    assert e["wal_timeline_switches"] == THE_SWITCH
+
+
+def test_a_timeline_with_its_own_backup_is_expected(monkeypatch):
+    """After a promotion and a fresh backup there is nothing to report."""
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts(
+            "00000001000000D900000010", "00000002000000D900000090"
+        ),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == []
+
+
+def test_each_timeline_is_measured_from_its_own_oldest_backup():
+    """A gap counts per timeline, behind that timeline's first backup."""
+    bereiche = [
+        {"archive": "17-1", "von": von, "bis": von}
+        for von in (
+            "000000010000000000000003",
+            "000000010000000000000009",
+            "000000020000000000000010",
+            "000000020000000000000020",
+            "000000020000000000000030",
+        )
+    ]
+    assert lp._wal_gaps(bereiche) == 3
+    starts = {
+        ("17-1", "00000001"): "000000010000000000000003",
+        ("17-1", "00000002"): "000000020000000000000025",
+    }
+    assert lp._wal_gaps_after_backup(bereiche, starts) == 2
+
+
+def test_an_older_timeline_without_a_backup_is_the_past():
+    """Leftovers from before the oldest backup are no unexpected switch."""
+    bereiche = [
+        {"archive": "17-1", "von": von, "bis": von}
+        for von in ("000000010000000000000003", "000000020000000000000004")
+    ]
+    starts = {("17-1", "00000002"): "000000020000000000000004"}
+    assert lp._wal_timeline_switches(bereiche, starts) == []
+    # An archiveId without any backup (before a major upgrade) neither.
+    assert lp._wal_timeline_switches(bereiche, {}) == []
+
+
+def test_unreadable_backups_report_every_timeline_switch(monkeypatch):
+    """Not judged must not look like 'no switch'."""
+    _fake_docker_mit_info(
+        monkeypatch, SIDE_BRANCH_AND_GAP, RuntimeError("kein Repo")
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps_after_backup"] == 1
+    assert e["wal_timeline_switches"] == THE_SWITCH
+    assert "kein Repo" in e["wal_gaps_note"]
+
+
+def test_the_console_names_a_side_branch_without_calling_it_a_gap(
+    monkeypatch, tmp_path
+):
+    from click.testing import CliRunner
+
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts("00000001000000D900000010"),
+    )
+    config = tmp_path / "bench.json"
+    config.write_text(json.dumps(BENCH_S3))
+    result = CliRunner().invoke(
+        lp.pgbackrest_repo_verify,
+        ["--bench-config", str(config), "--stanza", "kunde-a"],
+        obj=FakeConfig(),
+    )
+    assert result.exit_code == 0, result.output
+    assert "Luecke" not in result.output
+    assert "Zeitlinie" in result.output
+    assert "00000002000000D900000089..00000002000000D900000092" in (
+        result.output
+    )
 
 
 def test_a_damaged_repository_still_fails(monkeypatch):
@@ -2432,6 +2597,30 @@ def test_nothing_new_still_checks_the_wal_chain(monkeypatch, tmp_path):
     assert _verified_sets(aufrufe) == []
     assert e["wal_gaps"] == 1
     assert e["wal_gaps_after_backup"] == 1
+
+
+def test_the_incremental_mode_keeps_a_side_branch_apart(monkeypatch, tmp_path):
+    """Same judgement as the full mode, from the archive listing."""
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000010000000000000005",
+        "000000020000000000000004",
+        "000000020000000000000005",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "passed", e
+    assert e["wal_gaps"] == 0
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == [
+        {
+            "archive": "17-1",
+            "timeline": "00000002",
+            "von": "000000020000000000000004",
+            "bis": "000000020000000000000005",
+        }
+    ]
 
 
 def test_a_failed_set_is_not_remembered(monkeypatch, tmp_path):

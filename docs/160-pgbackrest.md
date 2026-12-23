@@ -616,8 +616,9 @@ Then each run:
    the file names, by the same rules as `verify` (a new timeline starts a new
    range, a segment stored twice is a defect and counts as missing). Only
    finished WAL files count: a `*.pgbackrest.tmp` left behind by an
-   interrupted upload is ignored, as `verify` does. So `wal_gaps` and
-   `wal_gaps_after_backup` keep their meaning.
+   interrupted upload is ignored, as `verify` does. So `wal_gaps`,
+   `wal_gaps_after_backup` and `wal_timeline_switches` mean the same as in the
+   full mode (see below).
 
 The result carries `mode`, `sets_verified`, `sets_failed`, `sets_open` and
 `sets_total` in addition. One state file can hold all areas and stores; sets
@@ -655,9 +656,24 @@ Two traps in `repo-verify`, both learned the hard way:
   `status: ok` declares every healthy repository broken. Read for _problems_.
 
 With `--log-level-console=detail` the WAL ranges appear in the log, and that is
-the real prize: **more than one range per `archiveId` means WAL is missing in
-between** — the only way to see a queue that was silently discarded (see _The
-one setting that can silently lose WAL_).
+the real prize: **more than one range per `archiveId` and timeline means WAL is
+missing in between** — the only way to see a queue that was silently discarded
+(see _The one setting that can silently lose WAL_). The timeline is the first
+eight hex digits of the segment name. The proof file carries:
+
+| Field                   | Meaning                                                                                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wal_gaps`              | all gaps, counted within each timeline                                                                                                                          |
+| `wal_gaps_after_backup` | the gaps a restore would hit: on a timeline that carries a backup, behind the start of its oldest backup. This is the number to alarm on                        |
+| `wal_timeline_switches` | timelines that hold WAL but no backup, and are newer than the oldest timeline with one (`archive`, `timeline`, `von`, `bis`). Not a gap, and not counted as one |
+| `wal_gaps_note`         | only when the backups could not be read: then every gap counts and every further timeline is reported                                                           |
+
+A timeline switch has two common reasons. Either a copy of the cluster was
+promoted and archived into the same repository; that side branch does no harm
+to the backups, but find out who wrote it. Or the instance itself was promoted
+(a restore, a `timeline jump`) and has no backup on the new timeline yet: then
+take a full backup. Until it exists, a gap on the new timeline shows up in
+`wal_gaps` but not in `wal_gaps_after_backup`.
 
 ### Restoring
 

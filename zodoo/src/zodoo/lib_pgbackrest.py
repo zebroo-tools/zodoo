@@ -2334,20 +2334,34 @@ def _read_verify_output(text, stanza):
     return ("error" if meldungen else "ok"), meldungen, bereiche
 
 
+def _timeline(segment):
+    """The timeline of a WAL segment: the first 8 of its 24 hex digits."""
+    return segment[:8]
+
+
+def _wal_ranges_per_timeline(bereiche):
+    """(archiveId, timeline) -> its ranges, in the order of the WAL."""
+    je_zeitlinie = {}
+    for b in sorted(bereiche, key=lambda b: b["von"]):
+        schluessel = (b["archive"], _timeline(b["von"]))
+        je_zeitlinie.setdefault(schluessel, []).append(b)
+    return je_zeitlinie
+
+
 def _wal_gaps(bereiche):
-    """Fehlende WAL-Abschnitte: je archiveId ein Abschnitt weniger als noetig."""
-    je_kennung = {}
-    for b in bereiche:
-        je_kennung[b["archive"]] = je_kennung.get(b["archive"], 0) + 1
-    return sum(max(0, n - 1) for n in je_kennung.values())
+    """Missing WAL: per archiveId and timeline one range less than found.
+
+    A new timeline always starts a new range. That is a switch, not missing
+    WAL, so ranges of different timelines are never compared.
+    """
+    return sum(len(b) - 1 for b in _wal_ranges_per_timeline(bereiche).values())
 
 
 def _oldest_backup_starts(info):
-    """archiveId -> erstes WAL-Segment der aeltesten Sicherung darin.
+    """(archiveId, timeline) -> first WAL segment of its oldest backup.
 
-    Aus `info --output=json`. Die archiveId setzt sich aus Hauptversion und
-    db-Id zusammen ("16-1"); jede Sicherung verweist ueber database.id auf
-    ihren db-Eintrag.
+    From `info --output=json`. The archiveId is major version and db id
+    ("16-1"); every backup points to its db entry through database.id.
     """
     daten = (info or [{}])[0]
     kennungen = {
@@ -2358,31 +2372,60 @@ def _oldest_backup_starts(info):
     for backup in daten.get("backup") or []:
         kennung = kennungen.get((backup.get("database") or {}).get("id"))
         start = (backup.get("archive") or {}).get("start")
-        if kennung and start and start < starts.get(kennung, "~"):
-            starts[kennung] = start
+        if not kennung or not start:
+            continue
+        schluessel = (kennung, _timeline(start))
+        starts[schluessel] = min(start, starts.get(schluessel, start))
     return starts
 
 
 def _wal_gaps_after_backup(bereiche, starts):
-    """Luecken, ueber die eine Wiederherstellung tatsaechlich stolpert.
+    """The gaps a restore would actually hit.
 
-    Eine Luecke VOR der aeltesten Sicherung stoert niemanden - dorthin fuehrt
-    ohnehin kein Weg zurueck, und bei jeder neuen Instanz gibt es sie. Zaehlt
-    nur, wo der Abschnitt nach der Luecke hinter dem Start der aeltesten
-    Sicherung beginnt. archiveIds ohne Sicherung (Reste vor einem
-    Major-Upgrade) zaehlen nicht. WAL-Namen sind gleich lange Hex-Strings,
-    der Textvergleich ist also auch der Positionsvergleich.
+    A gap BEFORE the oldest backup bothers nobody: no way leads back there,
+    and every new instance has one. Only gaps on a timeline that carries a
+    backup count, and only where the range behind the gap begins after the
+    start of the oldest backup on that timeline. archiveIds without a backup
+    (leftovers from before a major upgrade) do not count. Segment names are
+    hex strings of equal length, so within one timeline comparing the text
+    compares the position.
     """
-    je_kennung = {}
-    for b in bereiche:
-        je_kennung.setdefault(b["archive"], []).append(b["von"])
     luecken = 0
-    for kennung, anfaenge in je_kennung.items():
-        start = starts.get(kennung)
+    for schluessel, abschnitte in _wal_ranges_per_timeline(bereiche).items():
+        start = starts.get(schluessel)
         if start is None:
             continue
-        luecken += sum(1 for von in sorted(anfaenge)[1:] if von > start)
+        luecken += sum(1 for b in abschnitte[1:] if b["von"] > start)
     return luecken
+
+
+def _wal_timeline_switches(bereiche, starts):
+    """Timelines nobody expects: WAL, but no backup of their own.
+
+    Reported are timelines newer than the oldest one with a backup in the
+    same archiveId - either a side branch (something else archived into this
+    repository) or a promotion that no backup followed yet. Older timelines
+    are the past from before the oldest backup.
+    With `starts` None (backups unreadable) every timeline but the first of
+    an archiveId is reported.
+    """
+    je_zeitlinie = _wal_ranges_per_timeline(bereiche)
+    mit_sicherung = je_zeitlinie if starts is None else starts
+    aelteste = {}
+    for kennung, zeitlinie in mit_sicherung:
+        aelteste[kennung] = min(zeitlinie, aelteste.get(kennung, zeitlinie))
+    return [
+        {
+            "archive": kennung,
+            "timeline": zeitlinie,
+            "von": abschnitte[0]["von"],
+            "bis": abschnitte[-1]["bis"],
+        }
+        for (kennung, zeitlinie), abschnitte in sorted(je_zeitlinie.items())
+        if kennung in aelteste
+        and zeitlinie > aelteste[kennung]
+        and (starts is None or (kennung, zeitlinie) not in starts)
+    ]
 
 
 def _pgbr_bench_run(umgebung, *args, timeout):
@@ -2584,27 +2627,34 @@ def _save_verified(pfad, store, stanza, verified):
 
 
 def _set_wal_gap_fields(ergebnis, bereiche, starts):
-    """wal_bereiche, wal_gaps and wal_gaps_after_backup for the result.
+    """The wal_* fields of the result: ranges, gaps and timeline switches.
 
-    `starts` is a callable, so the info call only happens when there is a
-    gap to judge.
+    `starts` is a callable, so the info call only happens when there is
+    something to judge: a gap or a second timeline.
     """
     ergebnis["wal_bereiche"] = bereiche
     ergebnis["wal_gaps"] = _wal_gaps(bereiche)
-    if not ergebnis["wal_gaps"]:
-        ergebnis["wal_gaps_after_backup"] = 0
+    ergebnis["wal_gaps_after_backup"] = 0
+    ergebnis["wal_timeline_switches"] = []
+    # One range per archiveId: neither a gap nor a second timeline.
+    if len(bereiche) == len({b["archive"] for b in bereiche}):
         return
     try:
-        ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
-            bereiche, starts()
-        )
+        sicherungen = starts()
+        nach_sicherung = _wal_gaps_after_backup(bereiche, sicherungen)
     except Exception as ex:  # noqa: BLE001
-        # Not measured must not look like "no gap": then every gap counts.
-        ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
+        # Not measured must not look like "no gap": then every gap counts,
+        # and every further timeline is reported.
+        sicherungen = None
+        nach_sicherung = ergebnis["wal_gaps"]
         ergebnis["wal_gaps_note"] = (
-            f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
-            f"{type(ex).__name__}: {ex}"
+            f"Sicherungen nicht lesbar, alle Luecken und Zeitlinien-Wechsel "
+            f"gezaehlt: {type(ex).__name__}: {ex}"
         )[:500]
+    ergebnis["wal_gaps_after_backup"] = nach_sicherung
+    ergebnis["wal_timeline_switches"] = _wal_timeline_switches(
+        bereiche, sicherungen
+    )
 
 
 def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
@@ -3010,6 +3060,13 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                         f"{b['von']}..{b['bis']}"
                         for b in ergebnis.get("wal_bereiche") or []
                     ),
+                    fg="yellow",
+                )
+            for w in ergebnis.get("wal_timeline_switches") or []:
+                click.secho(
+                    f"  HINWEIS: Zeitlinie {int(w['timeline'], 16)} in "
+                    f"{w['archive']} hat WAL, aber keine Sicherung - "
+                    f"{w['von']}..{w['bis']}",
                     fg="yellow",
                 )
         else:
