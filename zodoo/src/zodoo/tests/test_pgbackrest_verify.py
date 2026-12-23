@@ -1307,6 +1307,10 @@ def test_a_clean_run_has_no_verdict_line():
     assert len(bereiche) == 1
 
 
+def _count(bereiche, starts):
+    return lp._count_wal_gaps(bereiche, starts, lp.WAL_SEGMENT_SIZE)
+
+
 def test_gaps_are_counted_but_are_not_a_failure():
     """Luecken sind die eigentliche Frage - aber kein Fehlschlag.
 
@@ -1320,18 +1324,8 @@ def test_gaps_are_counted_but_are_not_a_failure():
     )
     assert urteil == "ok"
     assert len(bereiche) == 3
-    assert lp._wal_gaps(bereiche) == 2
-    assert lp._wal_gaps([]) == 0
-    # Zwei archiveIds mit je einem Abschnitt sind KEINE Luecke.
-    assert (
-        lp._wal_gaps(
-            [
-                {"archive": "17-1", "von": "a", "bis": "b"},
-                {"archive": "16-1", "von": "c", "bis": "d"},
-            ]
-        )
-        == 0
-    )
+    assert _count(bereiche, {})[0] == 2
+    assert _count([], {}) == (0, 0)
 
 
 def test_a_damaged_repository_is_a_failure_even_though_pgbackrest_exits_zero_2():
@@ -1431,7 +1425,10 @@ def test_oldest_backup_start_per_archive_id():
 def test_only_gaps_after_the_oldest_backup_count():
     """Eine Luecke vor der aeltesten Sicherung ist normal, danach nicht."""
     _, _, bereiche = lp._read_verify_output(OUTPUT_WITH_GAPS, "kunde-a")
-    zaehle = lp._wal_gaps_after_backup
+
+    def zaehle(bereiche, starts):
+        return _count(bereiche, starts)[1]
+
     assert (
         zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000014"})
         == 2
@@ -1578,24 +1575,123 @@ def test_a_timeline_with_its_own_backup_is_expected(monkeypatch):
     assert e["wal_timeline_switches"] == []
 
 
-def test_each_timeline_is_measured_from_its_own_oldest_backup():
-    """A gap counts per timeline, behind that timeline's first backup."""
-    bereiche = [
-        {"archive": "17-1", "von": von, "bis": von}
-        for von in (
-            "000000010000000000000003",
-            "000000010000000000000009",
-            "000000020000000000000010",
-            "000000020000000000000020",
-            "000000020000000000000030",
+def _ranges(*abschnitte, archive="17-1"):
+    """ "1:03-05" -> timeline 1, segments 03 to 05."""
+    bereiche = []
+    for abschnitt in abschnitte:
+        zeitlinie, spanne = abschnitt.split(":")
+        von, bis = spanne.split("-")
+        bereiche.append(
+            {
+                "archive": archive,
+                "von": _segment(zeitlinie, von),
+                "bis": _segment(zeitlinie, bis),
+            }
         )
-    ]
-    assert lp._wal_gaps(bereiche) == 3
-    starts = {
-        ("17-1", "00000001"): "000000010000000000000003",
-        ("17-1", "00000002"): "000000020000000000000025",
+    return bereiche
+
+
+def _segment(zeitlinie, position):
+    return f"{int(zeitlinie):08X}{int(position, 16):016X}"
+
+
+def _starts(*sicherungen, archive="17-1"):
+    return {
+        (archive, f"{int(zeitlinie):08X}"): _segment(zeitlinie, position)
+        for zeitlinie, position in (s.split(":") for s in sicherungen)
     }
-    assert lp._wal_gaps_after_backup(bereiche, starts) == 2
+
+
+@pytest.mark.parametrize(
+    "abschnitte, sicherungen, erwartet",
+    [
+        # Clean promotion: the new timeline begins in the segment the old one
+        # ended in, or in the next one.
+        (["1:03-05", "2:05-20"], ["1:03", "2:10"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["1:03", "2:10"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["1:03"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["2:10"], (0, 0)),
+        # ... also across the end of a WAL log file.
+        (["1:03-FF", "2:100000000-100000005"], ["1:03"], (0, 0)),
+        (["1:03-FF", "2:100000001-100000005"], ["1:03"], (1, 1)),
+        # WAL missing exactly at the switch.
+        (["1:03-05", "2:09-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-05", "2:09-30"], ["1:03"], (1, 1)),
+        # ... but no backup from before it: nobody restores across it.
+        (["1:03-05", "2:09-30"], ["2:20"], (1, 0)),
+        (["1:03-05", "2:09-30"], ["2:09"], (1, 0)),
+        # Hole on the new timeline before its own first backup: the way from
+        # the backup on timeline 1 leads through it.
+        (["1:03-05", "2:06-08", "2:11-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-05", "2:06-08", "2:11-30"], ["1:03"], (1, 1)),
+        (["1:03-05", "2:06-08", "2:11-30"], ["2:20"], (1, 0)),
+        # Not if the older backup began after the new timeline branched off.
+        (["1:03-30", "2:06-08", "2:11-30"], ["1:10", "2:20"], (1, 0)),
+        # The WAL begins after the start of the backup it belongs to. Counted
+        # once, even if it is a hole at the switch as well.
+        (["1:03-05", "2:23-30"], ["2:20"], (1, 1)),
+        (["1:03-05", "2:23-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-30", "2:23-30"], ["1:03", "2:20"], (1, 1)),
+        # A gap right before the oldest backup is none a restore hits.
+        (["1:03-05", "1:09-30"], ["1:09"], (1, 0)),
+        (["1:03-05", "1:09-30"], ["1:08"], (1, 1)),
+        # A timeline parallel to timeline 1 is no gap, but a hole in it is:
+        # after a point-in-time restore it is the line in use.
+        (["1:03-30", "2:10-12"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:03"], (1, 1)),
+        # ... unless every backup began after it branched off.
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:11"], (1, 0)),
+        # Its end does not hide the WAL missing at a later promotion of
+        # timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:55-60"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:31-40"], ["1:03"], (0, 0)),
+        # ... but a timeline beginning right at its end continues it, and
+        # the next one continues that.
+        (["1:03-30", "2:10-50", "3:50-60"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:61-70"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:63-70"], ["1:03"], (1, 1)),
+        # With a backup of its own it is a line in use like timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03", "2:12"], (0, 0)),
+        # Three timelines: the highest older position decides.
+        (["1:03-05", "2:06-10", "3:11-20"], ["1:03"], (0, 0)),
+        (["1:03-05", "2:06-10", "3:13-20"], ["1:03"], (1, 1)),
+        # Backups unreadable: every gap counts.
+        (["1:03-05", "2:09-10", "2:13-20"], None, (2, 2)),
+    ],
+)
+def test_gaps_around_a_timeline_switch(abschnitte, sicherungen, erwartet):
+    starts = None if sicherungen is None else _starts(*sicherungen)
+    assert _count(_ranges(*abschnitte), starts) == erwartet
+
+
+def test_archive_ids_are_never_compared_with_each_other():
+    """After a major upgrade the timeline starts again at 1."""
+    bereiche = _ranges("1:03-05", archive="16-1") + _ranges(
+        "1:09-20", "2:30-35", archive="17-2"
+    )
+    # Only the hole between timeline 1 and 2 of 17-2.
+    assert _count(bereiche, _starts("1:03", archive="16-1")) == (1, 0)
+    assert _count(bereiche, _starts("1:09", archive="17-2")) == (1, 1)
+    assert _count(bereiche[:2], _starts("1:03", archive="16-1")) == (0, 0)
+
+
+def test_the_switch_uses_the_segment_size_of_the_area(monkeypatch):
+    """With 64 MiB segments ...3F is the last one of a WAL log file."""
+    ausgabe = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 000000010000000100000010, wal stop: 00000001000000010000003F
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 000000020000000200000000, wal stop: 000000020000000200000005
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+    info = _info_with_starts("000000010000000100000010")
+    _fake_docker_mit_info(monkeypatch, ausgabe, info)
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert (e["wal_gaps"], e["wal_gaps_after_backup"]) == (1, 1)
+    e = lp.run_repo_verify_bench(
+        dict(BENCH_S3, wal_segment_size=64 * 1024 * 1024), "kunde-a"
+    )
+    assert (e["wal_gaps"], e["wal_gaps_after_backup"]) == (0, 0)
 
 
 def test_an_older_timeline_without_a_backup_is_the_past():
@@ -2621,6 +2717,33 @@ def test_the_incremental_mode_keeps_a_side_branch_apart(monkeypatch, tmp_path):
             "bis": "000000020000000000000005",
         }
     ]
+
+
+def test_the_incremental_mode_sees_a_gap_at_the_switch(monkeypatch, tmp_path):
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000020000000000000007",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+
+
+def test_the_incremental_mode_counts_a_gap_beside_a_side_branch(
+    monkeypatch, tmp_path
+):
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000005",
+        "000000020000000000000004",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+    assert len(e["wal_timeline_switches"]) == 1
 
 
 def test_a_failed_set_is_not_remembered(monkeypatch, tmp_path):
