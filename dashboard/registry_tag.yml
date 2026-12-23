@@ -1,0 +1,6 @@
+# Tag of the only image built from this directory: odoo_metrics_exporter (see
+# _BUILD_CONTEXT_ALIASES in lib_zodoo_registry.py). Without this file the tag
+# falls back to the global one, which needs a project's requirements.hash - the
+# prebuild project has none, so the image was built but never uploaded.
+settings: []
+tag_prefix: []

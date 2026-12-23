@@ -1,0 +1,3 @@
+type: fix
+description: "Vorgebaute Images: Der Workflow „Prebuild generic images“ baut pgbackrest und offsite auch auf Runnern mit DEVMODE=1. Bisher brach er mit „could not find any target matching 'pgbackrest'“ ab, sobald eines der beiden Images nicht in der Registry lag. odoo_metrics_exporter bekommt einen eigenen Inhalts-Tag und wird mit hochgeladen; „odoo build“ zieht das Image danach, statt es selbst zu bauen. Ein volles Artefakt-Kontingent bei GitHub macht den Lauf nicht mehr rot, der CVE-Scan sperrt den Upload weiterhin."
+breaking: false
