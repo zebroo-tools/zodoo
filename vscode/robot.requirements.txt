@@ -30,7 +30,7 @@ chardet==5.0.0
 pdfminer.six==20220524
 pyClamd==0.4.0
 bleach==5.0.1
-redis==4.3.4
+redis==4.4.4
 pylibdmtx==0.1.10
 Wand==0.6.8
 decorator==4.0.10
