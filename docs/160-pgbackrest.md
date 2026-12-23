@@ -671,8 +671,23 @@ eight hex digits of the segment name. The proof file carries:
 A new timeline continues the older one when it begins in the segment where the
 older one ends, or in the next. If it begins later, the WAL in between is
 missing and counts as a gap. A timeline that begins earlier runs parallel to
-the older one. Without a backup of its own it is a side branch: a hole in it
-only shows up in `wal_gaps`.
+the older one; its start is no gap.
+
+The segment names do not tell whether a parallel timeline without a backup of
+its own is a promoted test copy or the instance itself after a point-in-time
+restore. In doubt the check reports a gap:
+
+- A hole inside such a timeline counts in `wal_gaps_after_backup`, if a backup
+  from before its start exists. For a test copy that alarm is harmless.
+- The end of such a timeline does not hide missing WAL at a later switch. A
+  timeline that begins exactly at its end continues it. One that begins
+  elsewhere behind the main line counts as a gap, even if it branched off
+  from the parallel timeline.
+
+Take a full backup on the timeline in use, so that the next switch is compared
+with it. A gap already reported stays until the backups before it have expired.
+If the main line and a parallel timeline both have backups, a new timeline is
+compared with the one that reaches further.
 
 An archive with a single unbroken range is not compared with the backups. That
 the range also covers the oldest backup is left to `pgbackrest verify`.

@@ -1635,10 +1635,24 @@ def _starts(*sicherungen, archive="17-1"):
         # A gap right before the oldest backup is none a restore hits.
         (["1:03-05", "1:09-30"], ["1:09"], (1, 0)),
         (["1:03-05", "1:09-30"], ["1:08"], (1, 1)),
-        # A side branch parallel to timeline 1 stays out, its own hole counts
-        # as a gap no restore hits.
+        # A timeline parallel to timeline 1 is no gap, but a hole in it is:
+        # after a point-in-time restore it is the line in use.
         (["1:03-30", "2:10-12"], ["1:03"], (0, 0)),
-        (["1:03-30", "2:10-12", "2:15-16"], ["1:03"], (1, 0)),
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:03"], (1, 1)),
+        # ... unless every backup began after it branched off.
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:11"], (1, 0)),
+        # Its end does not hide the WAL missing at a later promotion of
+        # timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:55-60"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:31-40"], ["1:03"], (0, 0)),
+        # ... but a timeline beginning right at its end continues it, and
+        # the next one continues that.
+        (["1:03-30", "2:10-50", "3:50-60"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:61-70"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:63-70"], ["1:03"], (1, 1)),
+        # With a backup of its own it is a line in use like timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03", "2:12"], (0, 0)),
         # Three timelines: the highest older position decides.
         (["1:03-05", "2:06-10", "3:11-20"], ["1:03"], (0, 0)),
         (["1:03-05", "2:06-10", "3:13-20"], ["1:03"], (1, 1)),

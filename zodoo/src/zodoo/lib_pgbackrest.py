@@ -2384,34 +2384,51 @@ def _count_wal_gaps(bereiche, starts, segment_size):
 
     - a hole between two ranges of one timeline,
     - a hole at the switch: the timeline begins later than right behind the
-      highest position of all older ones. A side branch running parallel to
-      an older timeline begins before that, so it is no gap,
+      older ones. A timeline that begins before their end runs parallel to
+      them, so its start is no gap,
     - a missing head: the timeline begins after the start of its own oldest
       backup.
 
     A restore hits a gap behind the oldest backup that leads there: one on
     the timeline itself, or one on an older timeline from before this one
-    began. A gap before that bothers nobody, every new instance has one. A
-    parallel timeline without a backup of its own is a side branch no restore
-    follows; its gaps only count in the first number.
+    began. A gap before that bothers nobody, every new instance has one.
+
+    The names do not tell what a parallel timeline without a backup of its
+    own is: a promoted test copy, or the instance itself after a
+    point-in-time restore. The `.history` files do not tell either, and may
+    be missing in the archive. When in doubt it is a gap:
+
+    - a hole inside such a timeline counts like any other,
+    - its end does not hide a hole at a later switch. Only a timeline that
+      begins exactly there continues it.
+
     With `starts` None (backups unreadable) every gap counts in both.
     """
+
+    def dahinter(position):
+        return _position(_next_wal_segment("0" * 8 + position, segment_size))
+
     alle = nach_sicherung = 0
-    aeltere_enden = {}
+    haupt_enden = {}
+    neben_enden = {}
     for (kennung, zeitlinie), abschnitte in sorted(
         _wal_ranges_per_timeline(bereiche).items()
     ):
         beginn = _position(abschnitte[0]["von"])
-        ende = aeltere_enden.get(kennung)
-        aeltere_enden[kennung] = max(
-            _position(abschnitte[-1]["bis"]), ende or ""
-        )
-        setzt_fort = ende is not None and beginn >= ende
-        loch_am_wechsel = setzt_fort and beginn > _position(
-            _next_wal_segment(zeitlinie + ende, segment_size)
-        )
-
+        letztes = _position(abschnitte[-1]["bis"])
         eigene = (starts or {}).get((kennung, zeitlinie))
+        haupt = haupt_enden.get(kennung)
+        neben = neben_enden.setdefault(kennung, [])
+        loch_am_wechsel = (
+            haupt is not None
+            and beginn > dahinter(haupt)
+            and not any(beginn in (ende, dahinter(ende)) for ende in neben)
+        )
+        if haupt is not None and beginn < haupt and not eigene:
+            neben.append(letztes)
+        else:
+            haupt_enden[kennung] = max(letztes, haupt or "")
+
         sicherungen = [
             _position(start)
             for (k, z), start in (starts or {}).items()
@@ -2424,7 +2441,7 @@ def _count_wal_gaps(bereiche, starts, segment_size):
 
         alle += len(abschnitte) - 1 + int(loch_am_wechsel or kopf_getroffen)
         nach_sicherung += int(kopf_getroffen)
-        if sicherungen and (eigene or setzt_fort):
+        if sicherungen:
             nach_sicherung += sum(
                 1
                 for b in abschnitte[1:]
