@@ -2339,6 +2339,11 @@ def _timeline(segment):
     return segment[:8]
 
 
+def _position(segment):
+    """The position of a WAL segment, comparable across timelines."""
+    return segment[8:]
+
+
 def _wal_ranges_per_timeline(bereiche):
     """(archiveId, timeline) -> its ranges, in the order of the WAL."""
     je_zeitlinie = {}
@@ -2346,15 +2351,6 @@ def _wal_ranges_per_timeline(bereiche):
         schluessel = (b["archive"], _timeline(b["von"]))
         je_zeitlinie.setdefault(schluessel, []).append(b)
     return je_zeitlinie
-
-
-def _wal_gaps(bereiche):
-    """Missing WAL: per archiveId and timeline one range less than found.
-
-    A new timeline always starts a new range. That is a switch, not missing
-    WAL, so ranges of different timelines are never compared.
-    """
-    return sum(len(b) - 1 for b in _wal_ranges_per_timeline(bereiche).values())
 
 
 def _oldest_backup_starts(info):
@@ -2379,24 +2375,62 @@ def _oldest_backup_starts(info):
     return starts
 
 
-def _wal_gaps_after_backup(bereiche, starts):
-    """The gaps a restore would actually hit.
+def _count_wal_gaps(bereiche, starts, segment_size):
+    """Missing WAL as (all gaps, gaps a restore would hit).
 
-    A gap BEFORE the oldest backup bothers nobody: no way leads back there,
-    and every new instance has one. Only gaps on a timeline that carries a
-    backup count, and only where the range behind the gap begins after the
-    start of the oldest backup on that timeline. archiveIds without a backup
-    (leftovers from before a major upgrade) do not count. Segment names are
-    hex strings of equal length, so within one timeline comparing the text
-    compares the position.
+    Counted per archiveId, timeline by timeline. Timelines are compared by
+    their position only (the 16 hex digits behind the timeline; equal length,
+    so comparing the text compares the position). A gap is:
+
+    - a hole between two ranges of one timeline,
+    - a hole at the switch: the timeline begins later than right behind the
+      highest position of all older ones. A side branch running parallel to
+      an older timeline begins before that, so it is no gap,
+    - a missing head: the timeline begins after the start of its own oldest
+      backup.
+
+    A restore hits a gap behind the oldest backup that leads there: one on
+    the timeline itself, or one on an older timeline from before this one
+    began. A gap before that bothers nobody, every new instance has one. A
+    parallel timeline without a backup of its own is a side branch no restore
+    follows; its gaps only count in the first number.
+    With `starts` None (backups unreadable) every gap counts in both.
     """
-    luecken = 0
-    for schluessel, abschnitte in _wal_ranges_per_timeline(bereiche).items():
-        start = starts.get(schluessel)
-        if start is None:
-            continue
-        luecken += sum(1 for b in abschnitte[1:] if b["von"] > start)
-    return luecken
+    alle = nach_sicherung = 0
+    aeltere_enden = {}
+    for (kennung, zeitlinie), abschnitte in sorted(
+        _wal_ranges_per_timeline(bereiche).items()
+    ):
+        beginn = _position(abschnitte[0]["von"])
+        ende = aeltere_enden.get(kennung)
+        aeltere_enden[kennung] = max(
+            _position(abschnitte[-1]["bis"]), ende or ""
+        )
+        setzt_fort = ende is not None and beginn >= ende
+        loch_am_wechsel = setzt_fort and beginn > _position(
+            _next_wal_segment(zeitlinie + ende, segment_size)
+        )
+
+        eigene = (starts or {}).get((kennung, zeitlinie))
+        sicherungen = [
+            _position(start)
+            for (k, z), start in (starts or {}).items()
+            if k == kennung and z < zeitlinie and _position(start) <= beginn
+        ]
+        kopf_getroffen = loch_am_wechsel and bool(sicherungen)
+        if eigene:
+            sicherungen.append(_position(eigene))
+            kopf_getroffen = kopf_getroffen or beginn > _position(eigene)
+
+        alle += len(abschnitte) - 1 + int(loch_am_wechsel or kopf_getroffen)
+        nach_sicherung += int(kopf_getroffen)
+        if sicherungen and (eigene or setzt_fort):
+            nach_sicherung += sum(
+                1
+                for b in abschnitte[1:]
+                if _position(b["von"]) > min(sicherungen)
+            )
+    return alle, alle if starts is None else nach_sicherung
 
 
 def _wal_timeline_switches(bereiche, starts):
@@ -2487,7 +2521,7 @@ def _backup_starts_bench(umgebung, stanza):
 REPO_VERIFY_MODES = ("full", "incremental")
 
 # PostgreSQL's default WAL segment size. Only needed to tell whether two WAL
-# segment names follow each other (incremental mode). Overridable per area
+# segment names follow each other. Overridable per area
 # ("wal_segment_size" in bytes) for clusters initialised with another size.
 WAL_SEGMENT_SIZE = 16 * 1024 * 1024
 
@@ -2626,14 +2660,14 @@ def _save_verified(pfad, store, stanza, verified):
     os.replace(tmp, pfad)
 
 
-def _set_wal_gap_fields(ergebnis, bereiche, starts):
+def _set_wal_gap_fields(ergebnis, bereiche, starts, segment_size):
     """The wal_* fields of the result: ranges, gaps and timeline switches.
 
     `starts` is a callable, so the info call only happens when there is
     something to judge: a gap or a second timeline.
     """
     ergebnis["wal_bereiche"] = bereiche
-    ergebnis["wal_gaps"] = _wal_gaps(bereiche)
+    ergebnis["wal_gaps"] = 0
     ergebnis["wal_gaps_after_backup"] = 0
     ergebnis["wal_timeline_switches"] = []
     # One range per archiveId: neither a gap nor a second timeline.
@@ -2641,23 +2675,24 @@ def _set_wal_gap_fields(ergebnis, bereiche, starts):
         return
     try:
         sicherungen = starts()
-        nach_sicherung = _wal_gaps_after_backup(bereiche, sicherungen)
     except Exception as ex:  # noqa: BLE001
         # Not measured must not look like "no gap": then every gap counts,
         # and every further timeline is reported.
         sicherungen = None
-        nach_sicherung = ergebnis["wal_gaps"]
         ergebnis["wal_gaps_note"] = (
             f"Sicherungen nicht lesbar, alle Luecken und Zeitlinien-Wechsel "
             f"gezaehlt: {type(ex).__name__}: {ex}"
         )[:500]
-    ergebnis["wal_gaps_after_backup"] = nach_sicherung
+    ergebnis["wal_gaps"], ergebnis["wal_gaps_after_backup"] = _count_wal_gaps(
+        bereiche, sicherungen, segment_size
+    )
     ergebnis["wal_timeline_switches"] = _wal_timeline_switches(
         bereiche, sicherungen
     )
 
 
-def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
+def _repo_verify_full(eigen, umgebung, stanza, timeout, ergebnis):
+    segment_size = _wal_segment_size(eigen, stanza)
     out = _pgbr_bench_run(
         umgebung,
         "--stanza",
@@ -2671,7 +2706,10 @@ def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
     text = (out.stdout or "") + (out.stderr or "")
     urteil, meldungen, bereiche = _read_verify_output(text, stanza)
     _set_wal_gap_fields(
-        ergebnis, bereiche, lambda: _backup_starts_bench(umgebung, stanza)
+        ergebnis,
+        bereiche,
+        lambda: _backup_starts_bench(umgebung, stanza),
+        segment_size,
     )
     if urteil is None:
         ergebnis["result"] = "failed"
@@ -2764,7 +2802,7 @@ def _repo_verify_incremental(eigen, umgebung, stanza, timeout, ergebnis):
     bereiche, wal_meldungen = _wal_ranges_from_listing(listing, segment_size)
     meldungen += wal_meldungen
     _set_wal_gap_fields(
-        ergebnis, bereiche, lambda: _oldest_backup_starts(info)
+        ergebnis, bereiche, lambda: _oldest_backup_starts(info), segment_size
     )
 
     ergebnis["mode"] = "incremental"
@@ -2832,7 +2870,7 @@ def run_repo_verify_bench(bench, stanza):
                 eigen, umgebung, stanza, timeout, ergebnis
             )
         else:
-            _repo_verify_full(umgebung, stanza, timeout, ergebnis)
+            _repo_verify_full(eigen, umgebung, stanza, timeout, ergebnis)
     except subprocess.TimeoutExpired as ex:
         ergebnis["result"] = "failed"
         gestoppt = (

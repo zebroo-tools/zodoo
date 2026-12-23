@@ -663,17 +663,27 @@ eight hex digits of the segment name. The proof file carries:
 
 | Field                   | Meaning                                                                                                                                                         |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wal_gaps`              | all gaps, counted within each timeline                                                                                                                          |
-| `wal_gaps_after_backup` | the gaps a restore would hit: on a timeline that carries a backup, behind the start of its oldest backup. This is the number to alarm on                        |
+| `wal_gaps`              | all gaps: holes within a timeline, a hole at the switch to a newer timeline, and WAL missing at the start of a timeline's oldest backup                         |
+| `wal_gaps_after_backup` | the gaps a restore would hit: behind the oldest backup that leads there, on the same timeline or on an older one. This is the number to alarm on                |
 | `wal_timeline_switches` | timelines that hold WAL but no backup, and are newer than the oldest timeline with one (`archive`, `timeline`, `von`, `bis`). Not a gap, and not counted as one |
 | `wal_gaps_note`         | only when the backups could not be read: then every gap counts and every further timeline is reported                                                           |
+
+A new timeline continues the older one when it begins in the segment where the
+older one ends, or in the next. If it begins later, the WAL in between is
+missing and counts as a gap. A timeline that begins earlier runs parallel to
+the older one. Without a backup of its own it is a side branch: a hole in it
+only shows up in `wal_gaps`.
+
+An archive with a single unbroken range is not compared with the backups. That
+the range also covers the oldest backup is left to `pgbackrest verify`.
 
 A timeline switch has two common reasons. Either a copy of the cluster was
 promoted and archived into the same repository; that side branch does no harm
 to the backups, but find out who wrote it. Or the instance itself was promoted
 (a restore, a `timeline jump`) and has no backup on the new timeline yet: then
-take a full backup. Until it exists, a gap on the new timeline shows up in
-`wal_gaps` but not in `wal_gaps_after_backup`.
+take a full backup. A gap between the last backup on the old timeline and that
+one counts in `wal_gaps_after_backup`, because a restore from the older backup
+runs through it.
 
 ### Restoring
 
