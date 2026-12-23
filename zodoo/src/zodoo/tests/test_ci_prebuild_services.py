@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -57,22 +58,65 @@ def _workflow_services():
     return services
 
 
-def _run_after_settings(service, settings):
-    path = REPO_ROOT / service / "__after_settings.py"
-    spec = importlib.util.spec_from_file_location(f"{service}_hook", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    module.after_settings(settings, config=None)
+def _default_settings():
+    settings = {}
+    for path in sorted(REPO_ROOT.glob("*/default.settings")):
+        settings.update(
+            re.findall(r"^(\w+)=(.*)$", path.read_text(), re.MULTILINE)
+        )
+    return settings
 
 
-@pytest.mark.parametrize("service", ["pgbackrest", "offsite"])
-def test_service_stays_enabled_on_devmode_runner(service):
-    assert service in _workflow_services()
-    settings = {"RUN_POSTGRES": "1", **_workflow_settings(), "DEVMODE": "1"}
+def _run_switch(service):
+    """RUN_* switch of a service: named after the directory it lives in."""
+    directory = service
+    if not (REPO_ROOT / service / "docker-compose.yml").exists():
+        directory = lib_zodoo_registry._BUILD_CONTEXT_ALIASES[service]
+    return f"RUN_{directory.upper()}"
 
-    _run_after_settings(service, settings)
 
-    assert settings[f"RUN_{service.upper()}"] == "1"
+def _hooks():
+    return {
+        path.parent.name: path
+        for path in sorted(REPO_ROOT.glob("*/__after_settings.py"))
+    }
+
+
+# These two need a real project (MANIFEST, gimera.yml) and cannot run here.
+HOOKS_NEEDING_A_PROJECT = {"odoo", "logcollector"}
+
+
+def _run_all_after_settings(settings):
+    config = SimpleNamespace(WORKING_DIR="/project")
+    for name, path in _hooks().items():
+        if name in HOOKS_NEEDING_A_PROJECT:
+            continue
+        spec = importlib.util.spec_from_file_location(f"{name}_hook", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        module.after_settings(settings, config=config)
+
+
+def test_all_services_stay_enabled_on_devmode_runner(monkeypatch, tmp_path):
+    """No hook may switch off a service that the workflow builds."""
+    # The postgres hook looks for ~/.odoo/postgres.conf.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    services = _workflow_services()
+    assert {"pgbackrest", "offsite"} <= set(services)
+    settings = {**_default_settings(), **_workflow_settings(), "DEVMODE": "1"}
+
+    _run_all_after_settings(settings)
+
+    switched_off = [s for s in services if settings[_run_switch(s)] != "1"]
+    assert switched_off == []
+
+
+@pytest.mark.parametrize("name", sorted(HOOKS_NEEDING_A_PROJECT))
+def test_skipped_hooks_do_not_touch_run_switches(name):
+    """Otherwise the test above would miss a service they switch off."""
+    assert not re.search(
+        r"""settings\[["']RUN_\w+["']\]\s*=[^=]""", _hooks()[name].read_text()
+    )
 
 
 def test_every_prebuilt_service_has_a_content_tag():

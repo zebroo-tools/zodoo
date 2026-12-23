@@ -197,8 +197,9 @@ the registry yet.
 If an image is missing in the registry, `odoo build` builds it locally. A failed
 prebuild therefore does not hand out images of an older zodoo state, the build
 only takes longer: the tag is computed from the content of the image directory.
-Packages from the base image do not enter the tag; under an unchanged tag they
-are as old as the last upload.
+Packages from the base image do not enter the tag: under an unchanged tag they
+are as old as the build that was uploaded for it. The weekly run does not rebuild
+an image that is already in the registry.
 
 Trivy is a pinned release binary, checked against its SHA-256 before use
 (`TRIVY_VERSION` / `TRIVY_SHA256` in the workflow). There is deliberately no
