@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.27.0
+
+- **Feature**: Monitoring: Der odoo_metrics_exporter meldet jetzt den Mailempfang: je Posteingangsserver, ob er aktiv ist, wann der letzte Abruf lief und seit wann er scheitert, dazu den Zeitpunkt der letzten eingegangenen Mail. Damit lässt sich ein Alarm auf ausbleibende Mails einrichten.
+
+
 ## 12.26.1
 
 - **Fix**: A dead apt cache no longer breaks builds: apt in the build checks on every run whether APT_PROXY_IP answers and downloads directly otherwise. The apt and pypi cache containers now run with restart policy unless-stopped (existing ones are switched over on the next odoo build). Takes effect after odoo reload.

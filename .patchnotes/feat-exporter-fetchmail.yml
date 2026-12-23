@@ -1,3 +1,0 @@
-type: feature
-description: "Monitoring: Der odoo_metrics_exporter meldet jetzt den Mailempfang: je Posteingangsserver, ob er aktiv ist, wann der letzte Abruf lief und seit wann er scheitert, dazu den Zeitpunkt der letzten eingegangenen Mail. Damit lässt sich ein Alarm auf ausbleibende Mails einrichten."
-breaking: false
