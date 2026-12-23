@@ -571,6 +571,7 @@ _EXCLUDE_FILES = {"buildsettings.env", ".gitignore"}
 _BUILD_CONTEXT_ALIASES = {
     "cronjobshell": "cronjobs",
     "odoo_base": "odoo",
+    "odoo_metrics_exporter": "dashboard",
 }
 
 

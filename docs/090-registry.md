@@ -132,9 +132,9 @@ build compiles CPython locally, which takes about a quarter of an hour. The
 registry URL already has a default, so this works with no configuration at all
 — there is no question to answer and nothing to log in to.
 
-Everything else stays behind the login: the per-service cache images
-(`zodoo-*`), every project namespace, and `/v2/_catalog` — the repository
-listing names customers, so it is not public.
+The per-service cache images (`zodoo-*`) are pulled anonymously as well.
+Everything else stays behind the login: every project namespace and
+`/v2/_catalog` — the repository listing names customers, so it is not public.
 
 | Setting                    | Description                                                                                        |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
@@ -186,6 +186,21 @@ anything is uploaded, every image is scanned for known vulnerabilities with
    that the IDs are still the same.
 3. `odoo zodoo-push <services>` uploads them.
 
+The build runs in a throwaway project that switches on every service it needs.
+On a machine with `DEVMODE=1` — the CI runners are such machines — `RUN_PGBACKREST=1`
+and `RUN_OFFSITE=1` have no effect on their own; the workflow therefore also sets
+`PGBR_FORCE_IN_DEVMODE=1` and `OFFSITE_FORCE_IN_DEVMODE=1`. A service that is
+switched off is missing from the compose file, and the build fails with
+`could not find any target matching '<service>'` as soon as its image is not in
+the registry yet.
+
+If an image is missing in the registry, `odoo build` builds it locally. A failed
+prebuild therefore does not hand out images of an older zodoo state, the build
+only takes longer: the tag is computed from the content of the image directory.
+Packages from the base image do not enter the tag: under an unchanged tag they
+are as old as the build that was uploaded for it. The weekly run does not rebuild
+an image that is already in the registry.
+
 Trivy is a pinned release binary, checked against its SHA-256 before use
 (`TRIVY_VERSION` / `TRIVY_SHA256` in the workflow). There is deliberately no
 override through repository variables: a new version means a PR that changes
@@ -199,6 +214,11 @@ any GitHub user can download the artifact. The JSON reports therefore leave
 out the image config (environment variables, build history). The CVE list
 itself stays in: the images are pulled anonymously, so anyone can scan them
 anyway.
+
+The report upload may fail without failing the job, e.g. when the GitHub
+artifact quota is full. The images are then built, scanned and uploaded as
+usual, only the artifact is missing; the table in the job summary is still
+there.
 
 **Findings do not fail the job.** The scan reports, it does not block; a
 threshold is a separate decision.
