@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.27.2
+
+- **Fix**: pgbackrest repo-verify: Fehlt WAL genau am Wechsel auf eine neue Zeitlinie, vor deren erster Sicherung oder am Anfang ihrer ältesten Sicherung, zählt das wieder als Lücke. Ein lückenloser Seitenzweig löst weiterhin keinen Alarm aus. Fehlt in ihm WAL, zählt das als Lücke, weil er nach einer Wiederherstellung die aktive Zeitlinie sein kann
+
+
 ## 12.27.1
 
 - **Fix**: pgbackrest repo-verify: WAL-Lücken werden je Zeitlinie gezählt. Ein Seitenzweig auf einer anderen Zeitlinie gilt nicht mehr als Lücke, sondern steht als wal_timeline_switches im Ergebnis und als HINWEIS in der Ausgabe
