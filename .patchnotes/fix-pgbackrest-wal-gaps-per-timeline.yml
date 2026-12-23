@@ -1,3 +1,0 @@
-type: fix
-description: "pgbackrest repo-verify: WAL-Lücken werden je Zeitlinie gezählt. Ein Seitenzweig auf einer anderen Zeitlinie gilt nicht mehr als Lücke, sondern steht als wal_timeline_switches im Ergebnis und als HINWEIS in der Ausgabe"
-breaking: false

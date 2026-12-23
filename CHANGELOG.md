@@ -1,5 +1,11 @@
 # Changelog
 
+## 12.27.1
+
+- **Fix**: pgbackrest repo-verify: WAL-Lücken werden je Zeitlinie gezählt. Ein Seitenzweig auf einer anderen Zeitlinie gilt nicht mehr als Lücke, sondern steht als wal_timeline_switches im Ergebnis und als HINWEIS in der Ausgabe
+- **Fix**: Vorgebaute Images: Der Workflow „Prebuild generic images“ baut pgbackrest und offsite auch auf Runnern mit DEVMODE=1. Bisher brach er mit „could not find any target matching 'pgbackrest'“ ab, sobald eines der beiden Images nicht in der Registry lag. odoo_metrics_exporter bekommt einen eigenen Inhalts-Tag und kann damit in die Registry. Ein volles Artefakt-Kontingent bei GitHub macht den Lauf nicht mehr rot. Schlägt der CVE-Scan selbst fehl, wird weiterhin nichts hochgeladen; Funde blockieren den Upload nicht. Prüfen: Unter Actions den Lauf „Prebuild generic images“ auf main öffnen, den der Merge auslöst. Er ist grün und lädt auch odoo_metrics_exporter hoch. Danach zieht „odoo build“ dieses Image, statt es selbst zu bauen.
+
+
 ## 12.27.0
 
 - **Feature**: Monitoring: Der odoo_metrics_exporter meldet jetzt den Mailempfang: je Posteingangsserver, ob er aktiv ist, wann der letzte Abruf lief und seit wann er scheitert, dazu den Zeitpunkt der letzten eingegangenen Mail. Damit lässt sich ein Alarm auf ausbleibende Mails einrichten.
