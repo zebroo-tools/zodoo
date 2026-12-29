@@ -46,8 +46,8 @@ services:
       - ${ODOO_IMAGES}/zodoo/src:/opt/zodoo:rw
       - ${ODOO_IMAGES}/vscode/bin/entrypoint.sh:/usr/local/bin/entrypoint.sh
       - ${ODOO_IMAGES}/vscode/bin/start.sh:/usr/local/bin/start.sh
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /var/lib/docker:/var/lib/docker
+      - ${DOCKER_SOCKET}:/var/run/docker.sock
+      - ${DOCKER_DATA_ROOT}:/var/lib/docker
       - "${ODOO_IMAGES}:/root/.odoo/images"
       - "${HOST_RUN_DIR}:/home/user1/.odoo/run/$PROJECT_NAME"
       - "${HOST_RUN_DIR}:/home/user1/.odoo/run/current"

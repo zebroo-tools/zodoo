@@ -13,7 +13,7 @@ services:
     labels:
       odoo_framework.apply_env: 0
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DOCKER_SOCKET}:/var/run/docker.sock
       - ${ODOO_IMAGES}/webssh/programs:/root/programs
     environment:
       - DOCKER_GID=${DOCKER_GID}

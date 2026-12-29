@@ -75,8 +75,8 @@ services:
       - "${HOST_RUN_DIR}:/opt/robot/.odoo/run/${PROJECT_NAME}"
       - "${ODOO_IMAGES}:/opt/robot/.odoo/images"
       - "${ODOO_IMAGES}:$ODOO_IMAGES"
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /var/lib/docker:/var/lib/docker
+      - ${DOCKER_SOCKET}:/var/run/docker.sock
+      - ${DOCKER_DATA_ROOT}:/var/lib/docker
       - robo_upload_files:/tmp/robo_upload_files
       - ${HOME}/.odoo:${HOME}/.odoo
 

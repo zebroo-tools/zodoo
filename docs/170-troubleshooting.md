@@ -188,6 +188,12 @@ odoo setting ODOO_PYTHON_VERSION=3.12
 odoo reload && odoo build
 ```
 
+### Proxy answers 503 under rootless Podman
+
+The proxy asks docker's DNS server `127.0.0.11`, which Podman does not have. Set
+`PROXY_DNS_SERVER` to the gateway address of the project network, see
+[Rootless Podman](./070-settings-reference.md#rootless-podman-experimental).
+
 ---
 
 ## Performance

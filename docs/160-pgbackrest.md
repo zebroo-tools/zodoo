@@ -517,6 +517,10 @@ the verify bench the limit can be set per area with `max_backup_age` (seconds)
 in `stanzas`, e.g. for an area that only backs up weekly. The proof file
 carries `backup_stop` and `backup_age`.
 
+With an encrypted repository, `verify` hands the passphrase to its throwaway
+containers as an environment variable. It is not part of the docker command
+line, so it does not show up in the process list.
+
 The restore itself may take one hour by default. A large area needs longer;
 on the bench set `restore_timeout` (seconds) for it in `stanzas`. When the
 time runs out, only the docker client is stopped — the restore container keeps

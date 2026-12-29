@@ -24,6 +24,6 @@ services:
       - "${ODOO_IMAGES}:/home/odoo/.odoo/images"
       - ${HOST_CUSTOMS_DIR}:/opt/src
       - ${HOST_CUSTOMS_DIR}:${HOST_CUSTOMS_DIR}
-      - /var/run/docker.sock:/var/run/docker.sock
-      - /var/lib/docker:/var/lib/docker
+      - ${DOCKER_SOCKET}:/var/run/docker.sock
+      - ${DOCKER_DATA_ROOT}:/var/lib/docker
       - ${ODOO_IMAGES}/console/entrypoint.sh:/entrypoint.sh

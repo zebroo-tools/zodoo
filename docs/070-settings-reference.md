@@ -158,7 +158,8 @@ forced, the entrypoint renames nothing. On the host, files keep belonging to
 the user who runs the CLI.
 
 The cronjobs container drives pgBackRest, offsite and the restart watchdog
-through the docker socket. It gets `DOCKER_SOCKET` and `DOCKER_DATA_ROOT`
+through the docker socket. It gets `DOCKER_SOCKET` and `DOCKER_DATA_ROOT`, and
+so do coding, console, cronjobshell, dashboard, robot and vscode
 (defaults `/var/run/docker.sock`, `/var/lib/docker`); under rootless docker
 `odoo reload` replaces the defaults with the user's own daemon (`DOCKER_HOST`
 or `$XDG_RUNTIME_DIR/docker.sock`, and `docker info` → `DockerRootDir`).
@@ -167,6 +168,124 @@ Values set by hand are kept.
 Use case: several instances on one machine, each under its own unix user with
 its own rootless daemon - one instance's container cannot see another's files.
 Odoo logs a warning about running as root; that is expected here.
+
+## Rootless Podman (experimental)
+
+The docker CLI and `docker compose` can talk to a rootless Podman service
+instead of a docker daemon. This was tried on Ubuntu 24.04 with Podman 4.9.
+Treat it as experimental and read the list of untested parts below first.
+
+zodoo handles Podman like [rootless docker](#rootless-docker): `odoo reload`
+detects it and takes the socket from `DOCKER_HOST`. In the shell profile of the
+user who runs the instance:
+
+```bash
+export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock
+export DOCKER_API_VERSION=1.41
+export DOCKER_BUILDKIT=0
+export COMPOSE_BAKE=false
+```
+
+| Variable             | Value                        | Why                                                                                                                                 |
+| -------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `DOCKER_HOST`        | the user's own Podman socket | Otherwise the CLI looks for the docker daemon.                                                                                      |
+| `DOCKER_API_VERSION` | `1.41`                       | The API version Podman 4.9 speaks.                                                                                                  |
+| `DOCKER_BUILDKIT`    | `0`                          | Podman has no BuildKit. zodoo's default is `1`. With `0`, `odoo build` runs `docker compose build` instead of `docker buildx bake`. |
+| `COMPOSE_BAKE`       | `false`                      | Bake needs BuildKit too.                                                                                                            |
+
+These four are environment variables, so `odoo setting` does not set them. Cron
+jobs and systemd units on the host need them as well.
+
+`PROXY_DNS_SERVER` is a zodoo setting. Podman's DNS server listens on the
+gateway address of the project network, not on docker's `127.0.0.11`. Without
+the setting the proxy cannot resolve `odoo` and answers with 503. The network
+exists after the first `odoo up -d`:
+
+```bash
+docker network ls
+docker network inspect <network> --format '{{(index .IPAM.Config 0).Gateway}}'
+odoo setting PROXY_DNS_SERVER=<gateway address>
+odoo reload
+odoo up -d
+```
+
+Check the address again if the network was recreated.
+
+### Server setup
+
+Give every instance its own unix user with
+
+- a home directory with mode `700`,
+- its own range in `/etc/subuid` and `/etc/subgid`,
+- lingering (`loginctl enable-linger <user>`), so containers run without a login,
+- its own Podman socket (`systemctl --user enable --now podman.socket`).
+
+**Restart after a reboot.** zodoo uses `restart: unless-stopped`, but the
+`podman-restart.service` of Podman 4.9 only starts containers with `always`.
+Enable the unit for the user (`systemctl --user enable podman-restart.service`)
+and add a drop-in, e.g.
+`/etc/systemd/user/podman-restart.service.d/unless-stopped.conf`. The empty
+`ExecStop=` drops the original stop command. That one fails when no container
+has the policy `always`, and systemd would then skip the next one:
+
+```ini
+[Service]
+ExecStart=/usr/bin/podman $LOGGING start --all --filter restart-policy=unless-stopped
+ExecStop=
+ExecStop=/usr/bin/podman $LOGGING stop --filter restart-policy=always --filter restart-policy=unless-stopped
+```
+
+Unlike docker, this also starts containers you stopped on purpose, e.g. with
+`odoo stop`: the filter only looks at the policy, not at why a container is
+down. To keep a service off across reboots, disable it with its `RUN_...`
+setting or remove its container.
+
+**Hide the processes of other users.** Mount `/proc` with `hidepid` in
+`/etc/fstab`. Keep `nosuid,nodev,noexec`; `defaults` alone would drop them:
+
+```
+proc /proc proc nosuid,nodev,noexec,relatime,hidepid=invisible 0 0
+```
+
+This is not enough on its own, because systemd tells every user the command
+lines of all units over D-Bus. Deny those calls to everyone but root, e.g. in
+`/etc/dbus-1/system.d/zz-no-foreign-processes.conf`:
+
+```xml
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy context="default">
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Manager" send_member="GetUnitProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Service" send_member="GetProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Slice" send_member="GetProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Scope" send_member="GetProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Socket" send_member="GetProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Mount" send_member="GetProcesses"/>
+    <deny send_destination="org.freedesktop.systemd1" send_interface="org.freedesktop.systemd1.Swap" send_member="GetProcesses"/>
+  </policy>
+  <policy user="root">
+    <allow send_destination="org.freedesktop.systemd1"/>
+  </policy>
+</busconfig>
+```
+
+The rule covers the process lists only. Any user can still read the properties
+of a system unit, e.g. `systemctl show <unit> -p ExecStart`. Keep secrets out of
+the arguments of system units.
+
+### Not tested under Podman
+
+- the monitoring stack (dashboard, host cAdvisor, logsio),
+- the web router,
+- database snapshots,
+- offsite backup,
+- coding, console, cronjobshell, robot, vscode and novnc,
+- docker and Podman side by side on one machine,
+- continuous operation under load,
+- other distributions and Podman versions.
+
+Memory limits take effect. CPU limits are set on the container, but whether they
+hold was not measured.
 
 ## Registry
 

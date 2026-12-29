@@ -856,14 +856,17 @@ def _merge_env_dict(env):
     return res
 
 
+# BuildKit is on unless the user switched it off, e.g. for podman.
+DOCKER_BUILDKIT_DEFAULT = "1"
+
+
 def _set_default_envs(env):
     env = env or {}
-    env.update(
-        {
-            "DOCKER_BUILDKIT": "1",
-            "COMPOSE_DOCKER_CLI_BUILD": "1",
-        }
+    env.setdefault(
+        "DOCKER_BUILDKIT",
+        os.getenv("DOCKER_BUILDKIT", DOCKER_BUILDKIT_DEFAULT),
     )
+    env["COMPOSE_DOCKER_CLI_BUILD"] = "1"
     # docker compose >= 5 builds missing images through `buildx bake`, also
     # implicitly from `run`/`up` (e.g. cronjobshell during `restore`). Bake
     # then fails with "additional privileges requested: pass
@@ -3010,8 +3013,16 @@ def fast_file_hash(
     return h.hexdigest()
 
 
+def _has_container_marker():
+    """True when docker or podman left its marker file.
+
+    podman creates /run/.containerenv instead of /.dockerenv.
+    """
+    return any(Path(x).exists() for x in ("/.dockerenv", "/run/.containerenv"))
+
+
 def _is_in_container():
-    if Path("/.dockerenv").exists():
+    if _has_container_marker():
         return True
     # Kubernetes (e.g. EKS with containerd and cgroup v2) creates no
     # /.dockerenv and /proc/1/cgroup only shows "0::/", so neither check

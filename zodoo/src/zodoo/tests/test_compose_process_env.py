@@ -87,3 +87,41 @@ def test_dcexec_passes_bake_env(captured):
 def test_container_env_stays_out_of_compose_process(captured):
     dcrun(None, ["odoo", "true"], env={"DBNAME": "only_for_container"})
     assert captured[-1]["env"].get("DBNAME") != "only_for_container"
+
+
+@pytest.mark.parametrize("exported, expected", [(None, "1"), ("0", "0")])
+def test_buildkit_can_be_switched_off(
+    captured, monkeypatch, exported, expected
+):
+    """The docker-compatible API of podman has no BuildKit; an exported
+    DOCKER_BUILDKIT=0 has to survive. Without it BuildKit stays on."""
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
+    if exported is not None:
+        monkeypatch.setenv("DOCKER_BUILDKIT", exported)
+    dcrun(None, ["odoo", "true"])
+    assert captured[-1]["env"]["DOCKER_BUILDKIT"] == expected
+
+
+@pytest.mark.parametrize("exported, expected", [(None, "1"), ("0", "0")])
+def test_buildkit_setting_reaches_compose_config(
+    monkeypatch, exported, expected
+):
+    from zodoo import consts, lib_composer
+
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
+    if exported is not None:
+        monkeypatch.setenv("DOCKER_BUILDKIT", exported)
+    monkeypatch.setattr(
+        consts, "_resolve_docker_compose_bin", lambda: ["docker", "compose"]
+    )
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(kwargs["env"])
+        return SimpleNamespace(stdout="services: {}\n", returncode=0)
+
+    monkeypatch.setattr(lib_composer.subprocess, "run", fake_run)
+    getattr(lib_composer, "__run_docker_compose_config")(
+        SimpleNamespace(project_name="demo"), [{"services": {}}], {}
+    )
+    assert seen[0]["DOCKER_BUILDKIT"] == expected
