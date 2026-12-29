@@ -9,6 +9,8 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import arrow
 import inquirer
@@ -1071,6 +1073,11 @@ VERIFY_MINIMUMS = {
 }
 
 
+CIPHER_ENV = "PGBACKREST_REPO1_CIPHER_PASS"
+
+_DOCKER_RUN_ENV = ContextVar("docker_run_env", default=None)
+
+
 class VerifyFailed(Exception):
     """Ein Schritt der Probe ist gescheitert - mit Grund."""
 
@@ -1234,9 +1241,54 @@ def _verify_images(config):
     )
 
 
+def _verify_cipher_env(config):
+    """The repository passphrase as the sidecar gets it, or {}.
+
+    It is deliberately not in pgbackrest.conf but only in the environment of
+    the services that need it (see _inject_passphrase in
+    pgbackrest/__after_compose.py). The restore drill starts containers of its
+    own, so it has to hand the passphrase on - otherwise pgbackrest cannot
+    read an encrypted repository.
+    """
+    services = _compose_config(config).get("services", {})
+    environment = (services.get("pgbackrest") or {}).get("environment") or {}
+    passphrase = environment.get(CIPHER_ENV)
+    if not passphrase:
+        return {}
+    # `compose config` prints a literal dollar as "$$"
+    return {CIPHER_ENV: passphrase.replace("$$", "$")}
+
+
+@contextmanager
+def _docker_run_env(env):
+    """Environment for the containers `_docker("run", ...)` starts meanwhile.
+
+    Limited to the block on purpose: the verify bench uses the same `_docker`
+    for areas with passphrases of their own, and an environment variable would
+    override what their configuration says.
+    """
+    token = _DOCKER_RUN_ENV.set(env)
+    try:
+        yield
+    finally:
+        _DOCKER_RUN_ENV.reset(token)
+
+
 def _docker(*args, timeout=1800, check=True):
+    process_env = None
+    run_env = _DOCKER_RUN_ENV.get()
+    if run_env and args[0] == "run":
+        # By name only: docker takes the value from its own environment, so it
+        # does not show up in the process list.
+        names = sum((["-e", name] for name in run_env), [])
+        args = ("run", *names, *args[1:])
+        process_env = {**os.environ, **run_env}
     out = subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=timeout
+        ["docker", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=process_env,
     )
     if check and out.returncode != 0:
         raise VerifyFailed(
@@ -1855,6 +1907,7 @@ def run_verify(config, stanza=None):
             "bench": socket.gethostname(),
             "store": "projekt",
         }
+        cipher_env = _verify_cipher_env(config)
     except VerifyFailed as ex:
         # Auch das ist ein ERGEBNIS, kein Absturz - sonst sieht die
         # Ueberwachung "keine Probe gelaufen" statt "Probe gescheitert".
@@ -1877,7 +1930,8 @@ def run_verify(config, stanza=None):
             "seconds": 0,
             "store": "projekt",
         }
-    return _probe(umgebung, stanza)
+    with _docker_run_env(cipher_env):
+        return _probe(umgebung, stanza)
 
 
 # --------------------------------------------------------------------------- #

@@ -3143,3 +3143,73 @@ def test_the_proof_file_is_written_before_the_next_area_starts(
     assert result.exit_code == 1, result.output
     # The console line of the first area comes before that of the second.
     assert result.output.index("a-kaputt") < result.output.index("b-heil")
+
+
+# --------------------------------------------------------------------------- #
+# Encrypted repository: the containers of the drill need the passphrase        #
+# --------------------------------------------------------------------------- #
+
+CIPHER = "PGBACKREST_REPO1_CIPHER_PASS"
+
+
+def _verify_with_passphrase(monkeypatch, value):
+    """Run `run_verify` with a probe of two docker calls; return those calls."""
+    compose = json.loads(json.dumps(COMPOSE))
+    if value is not None:
+        compose["services"]["pgbackrest"]["environment"] = {CIPHER: value}
+    monkeypatch.delenv(CIPHER, raising=False)
+    monkeypatch.setattr(lp, "_compose_config", lambda config: compose)
+    monkeypatch.setattr(lp, "_verify_repo_is_local", lambda config: True)
+    monkeypatch.setattr(lp, "_repo_volume_from_container", lambda config: None)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw.get("env")))
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(lp.subprocess, "run", fake_run)
+
+    def probe(environment, stanza):
+        lp._docker("volume", "create", "scratch")
+        lp._docker("run", "--rm", "image", "pgbackrest", "info")
+        return {"result": "passed"}
+
+    monkeypatch.setattr(lp, "_probe", probe)
+    assert lp.run_verify(FakeConfig(), "main")["result"] == "passed"
+    return calls
+
+
+def test_the_passphrase_is_handed_on_by_name_only(monkeypatch):
+    """The process list of the host must not show the passphrase."""
+    (volume, volume_env), (run, run_env) = _verify_with_passphrase(
+        monkeypatch, "geheim"
+    )
+    assert run[:4] == ["docker", "run", "-e", CIPHER]
+    assert run_env[CIPHER] == "geheim"
+    assert "PATH" in run_env, "docker still needs its normal environment"
+    assert not any("geheim" in arg for arg in run + volume)
+    assert volume == ["docker", "volume", "create", "scratch"]
+    assert volume_env is None
+
+
+def test_a_dollar_in_the_passphrase_is_unescaped(monkeypatch):
+    """`docker compose config` prints a literal dollar as "$$"."""
+    calls = _verify_with_passphrase(monkeypatch, "a$$b")
+    assert calls[1][1][CIPHER] == "a$b"
+
+
+def test_an_unencrypted_repository_changes_nothing(monkeypatch):
+    calls = _verify_with_passphrase(monkeypatch, None)
+    assert calls[1] == (
+        ["docker", "run", "--rm", "image", "pgbackrest", "info"],
+        None,
+    )
+
+
+def test_the_passphrase_does_not_outlive_the_verify(monkeypatch):
+    """The bench checks foreign areas with passphrases of their own. A value
+    left behind would override what their configuration says."""
+    calls = _verify_with_passphrase(monkeypatch, "geheim")
+    assert CIPHER not in lp.os.environ
+    lp._docker("run", "--rm", "image")
+    assert calls[-1] == (["docker", "run", "--rm", "image"], None)
