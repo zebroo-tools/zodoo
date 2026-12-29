@@ -186,12 +186,12 @@ export DOCKER_BUILDKIT=0
 export COMPOSE_BAKE=false
 ```
 
-| Variable             | Value                        | Why                                             |
-| -------------------- | ---------------------------- | ----------------------------------------------- |
-| `DOCKER_HOST`        | the user's own Podman socket | Otherwise the CLI looks for the docker daemon.  |
-| `DOCKER_API_VERSION` | `1.41`                       | The API version Podman 4.9 speaks.              |
-| `DOCKER_BUILDKIT`    | `0`                          | Podman has no BuildKit. zodoo's default is `1`. |
-| `COMPOSE_BAKE`       | `false`                      | Bake needs BuildKit too.                        |
+| Variable             | Value                        | Why                                                                                                                                 |
+| -------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `DOCKER_HOST`        | the user's own Podman socket | Otherwise the CLI looks for the docker daemon.                                                                                      |
+| `DOCKER_API_VERSION` | `1.41`                       | The API version Podman 4.9 speaks.                                                                                                  |
+| `DOCKER_BUILDKIT`    | `0`                          | Podman has no BuildKit. zodoo's default is `1`. With `0`, `odoo build` runs `docker compose build` instead of `docker buildx bake`. |
+| `COMPOSE_BAKE`       | `false`                      | Bake needs BuildKit too.                                                                                                            |
 
 These four are environment variables, so `odoo setting` does not set them. Cron
 jobs and systemd units on the host need them as well.

@@ -803,6 +803,37 @@ def test_build_with_network_retry_returns_on_first_success(monkeypatch):
     assert "--no-cache" not in seen_cmds[0]
 
 
+@pytest.mark.parametrize(
+    "buildkit, builder",
+    [
+        (None, "buildx"),
+        ("1", "buildx"),
+        ("0", "compose"),
+        ("false", "compose"),
+    ],
+)
+def test_build_without_buildkit_does_not_use_bake(
+    monkeypatch, buildkit, builder
+):
+    """bake always needs BuildKit. With the buildx plugin installed, a build
+    against podman died booting the BuildKit container although
+    DOCKER_BUILDKIT=0 was exported."""
+    import zodoo.lib_control_with_docker as lcd
+
+    seen_cmds = []
+
+    def fake_popen(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        return _FakeProc([b"ok\n"], 0)
+
+    monkeypatch.setattr(lcd.subprocess, "Popen", fake_popen)
+    _patch_build_helpers(monkeypatch, lcd)
+
+    env = {} if buildkit is None else {"DOCKER_BUILDKIT": buildkit}
+    lcd._build_with_network_retry(_PrebuiltCfg(None), [], ["odoo"], env)
+    assert [cmd[1] for cmd in seen_cmds] == [builder]
+
+
 def test_build_with_network_retry_retries_with_no_cache_on_launchpad(
     monkeypatch,
 ):
