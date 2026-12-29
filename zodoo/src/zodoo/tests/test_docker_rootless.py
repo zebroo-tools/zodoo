@@ -261,3 +261,35 @@ class TestOwnDaemonForCronjobs:
         text = (REPO_ROOT / "cronjobs" / "default.settings").read_text()
         assert "DOCKER_SOCKET=/var/run/docker.sock" in text.splitlines()
         assert "DOCKER_DATA_ROOT=/var/lib/docker" in text.splitlines()
+
+    @pytest.mark.parametrize(
+        "path, mounts_data_root",
+        [
+            ("coding/docker-compose.yml", False),
+            ("console/docker-compose.yml", True),
+            ("console/docker-compose.run_devmode.yml", False),
+            ("cronjobshell/docker-compose.yml", True),
+            ("dashboard/docker-compose.yml", False),
+            ("robot/docker-compose.yml", True),
+            ("vscode/docker-compose.yml", True),
+        ],
+    )
+    def test_other_services_mount_the_configured_daemon(
+        self, path, mounts_data_root
+    ):
+        """These had the root daemon's paths hard-wired, too."""
+        import yaml
+
+        yml = yaml.safe_load((REPO_ROOT / path).read_text())
+        sources = {}
+        for service in yml["services"].values():
+            for volume in service.get("volumes") or []:
+                source, _, target = str(volume).rpartition(":")
+                if target == "ro":
+                    source, _, target = source.rpartition(":")
+                sources.setdefault(target, set()).add(source)
+
+        assert sources["/var/run/docker.sock"] == {"${DOCKER_SOCKET}"}
+        assert sources.get("/var/lib/docker") == (
+            {"${DOCKER_DATA_ROOT}"} if mounts_data_root else None
+        )

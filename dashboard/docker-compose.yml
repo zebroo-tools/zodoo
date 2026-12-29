@@ -105,7 +105,7 @@ services:
       - 12345
     volumes:
       - $ODOO_IMAGES/dashboard/config/config.alloy:/etc/alloy/config.alloy:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ${DOCKER_SOCKET}:/var/run/docker.sock:ro
       # shared with the proxy: the nginx JSON access log
       - dashboard_nginx_logs:/var/log/nginx:ro
       # persist log-tail positions so a container recreation doesn't re-ship
