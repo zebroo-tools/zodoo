@@ -950,7 +950,7 @@ def build(
     build_env = {
         "ODOO_VERSION": config.odoo_version,
         "DOCKER_DEFAULT_PLATFORM": f"linux/{_arch}",
-        "DOCKER_BUILDKIT": "1",
+        "DOCKER_BUILDKIT": os.getenv("DOCKER_BUILDKIT", "1"),
     }
     _build_with_network_retry(config, options, machines, build_env)
 

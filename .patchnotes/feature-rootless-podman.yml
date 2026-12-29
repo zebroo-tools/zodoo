@@ -1,0 +1,3 @@
+type: feature
+description: "Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst, Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md. Auch mit Docker neu: DOCKER_BUILDKIT aus der Umgebung gilt jetzt (bisher immer 1), abweichende DOCKER_SOCKET/DOCKER_DATA_ROOT wirken auch in coding, console, cronjobshell, dashboard, robot und vscode, und odoo pgbackrest verify funktioniert mit verschlüsseltem Repository"
+breaking: false

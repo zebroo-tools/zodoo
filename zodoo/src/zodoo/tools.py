@@ -860,7 +860,7 @@ def _set_default_envs(env):
     env = env or {}
     env.update(
         {
-            "DOCKER_BUILDKIT": "1",
+            "DOCKER_BUILDKIT": os.getenv("DOCKER_BUILDKIT", "1"),
             "COMPOSE_DOCKER_CLI_BUILD": "1",
         }
     )
