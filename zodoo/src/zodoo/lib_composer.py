@@ -43,6 +43,7 @@ from .cli import cli, pass_config, Commands
 from .lib_clickhelpers import AliasedGroup
 from .odoo_config import MANIFEST
 from .tools import execute_script
+from .tools import DOCKER_BUILDKIT_DEFAULT
 from .tools import _has_container_marker
 from .tools import ensure_project_name
 from .tools import update_docker_service
@@ -1495,7 +1496,7 @@ def __run_docker_compose_config(config, contents, env):
             d["DOCKER_GROUP_ID"] = str(grp.getgrnam("docker").gr_gid)
         except KeyError:
             d["DOCKER_GROUP_ID"] = "0"
-        d.setdefault("DOCKER_BUILDKIT", "1")
+        d.setdefault("DOCKER_BUILDKIT", DOCKER_BUILDKIT_DEFAULT)
 
         content = []
         for k, v in d.items():

@@ -235,6 +235,11 @@ ExecStop=
 ExecStop=/usr/bin/podman $LOGGING stop --filter restart-policy=always --filter restart-policy=unless-stopped
 ```
 
+Unlike docker, this also starts containers you stopped on purpose, e.g. with
+`odoo stop`: the filter only looks at the policy, not at why a container is
+down. To keep a service off across reboots, disable it with its `RUN_...`
+setting or remove its container.
+
 **Hide the processes of other users.** Mount `/proc` with `hidepid` in
 `/etc/fstab`. Keep `nosuid,nodev,noexec`; `defaults` alone would drop them:
 
@@ -263,6 +268,10 @@ lines of all units over D-Bus. Deny those calls to everyone but root, e.g. in
   </policy>
 </busconfig>
 ```
+
+The rule covers the process lists only. Any user can still read the properties
+of a system unit, e.g. `systemctl show <unit> -p ExecStart`. Keep secrets out of
+the arguments of system units.
 
 ### Not tested under Podman
 
