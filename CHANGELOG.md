@@ -1,5 +1,18 @@
 # Changelog
 
+## 12.28.0
+
+- **Feature**: Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst. Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md, Abschnitt „Rootless Podman“.
+
+  Das ist auch mit Docker neu, so lässt es sich prüfen:
+
+  - `DOCKER_BUILDKIT=0 odoo build` baut jetzt ohne BuildKit. Erwartet: Der Build läuft mit `docker compose build` durch. Bisher galt immer 1. Ohne die Variable bleibt es bei `docker buildx bake`.
+  - Eigene Werte für `DOCKER_SOCKET` und `DOCKER_DATA_ROOT` gelten auch in coding, console, cronjobshell, dashboard, robot und vscode. Nach `odoo reload` stehen sie bei diesen Diensten in der erzeugten docker-compose.yml, nach `odoo up -d` sind sie eingebunden.
+  - Unter rootless Docker oder Podman nach dem Update einmal `odoo reload` und `odoo up -d` ausführen. Die sechs Dienste sprechen dann mit dem Daemon des Benutzers. console startet dort mit `depends_on` statt `links`.
+  - zodoo erkennt jetzt auch Container mit `/run/.containerenv`, also Podman, Toolbox und Distrobox. Dort bricht `odoo reload` ab, wenn es eine außerhalb erzeugte docker-compose.yml mit Pfaden aus dem Container überschreiben würde. Bewusst übergehen: `ZODOO_ALLOW_CONTAINER_RECONFIG=1`.
+  - `odoo pgbackrest verify` läuft auch mit verschlüsseltem Repository durch. Bisher: Abbruch mit Fehler 37.
+
+
 ## 12.27.2
 
 - **Fix**: pgbackrest repo-verify: Fehlt WAL genau am Wechsel auf eine neue Zeitlinie, vor deren erster Sicherung oder am Anfang ihrer ältesten Sicherung, zählt das wieder als Lücke. Ein lückenloser Seitenzweig löst weiterhin keinen Alarm aus. Fehlt in ihm WAL, zählt das als Lücke, weil er nach einer Wiederherstellung die aktive Zeitlinie sein kann
