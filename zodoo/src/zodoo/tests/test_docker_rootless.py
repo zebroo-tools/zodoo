@@ -13,6 +13,7 @@ and keeps the host side chowning to the real host user. Found on a pool VM
 with one unix user per instance, 25.09.2026.
 """
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -293,3 +294,40 @@ class TestOwnDaemonForCronjobs:
         assert sources.get("/var/lib/docker") == (
             {"${DOCKER_DATA_ROOT}"} if mounts_data_root else None
         )
+
+
+@pytest.mark.parametrize("rootless", ["0", "1"])
+def test_console_has_no_links_with_a_rootless_daemon(rootless, monkeypatch):
+    """Podman rejects container links; the default compose file stays as it is."""
+    source = (
+        Path(__file__).resolve().parents[4] / "console" / "__after_compose.py"
+    )
+    if not source.exists():
+        pytest.skip(f"{source} not available")
+    spec = importlib.util.spec_from_file_location(
+        "console_after_compose", source
+    )
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook.shutil, "copy", lambda *a: None)
+
+    console = {"links": ["proxy"], "volumes": []}
+    hook.after_compose(
+        None,
+        {
+            "DOCKER_ROOTLESS": rootless,
+            "ODOO_IMAGES": "/i",
+            "HOST_RUN_DIR": "/r",
+        },
+        {"services": {"console": console}},
+        {"tools": SimpleNamespace(sync_folder=lambda *a, **k: None)},
+    )
+
+    if rootless == "1":
+        assert "links" not in console
+        assert console["depends_on"] == {
+            "proxy": {"condition": "service_started", "required": True}
+        }
+    else:
+        assert console["links"] == ["proxy"]
+        assert "depends_on" not in console
