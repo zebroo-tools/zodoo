@@ -43,6 +43,7 @@ from .cli import cli, pass_config, Commands
 from .lib_clickhelpers import AliasedGroup
 from .odoo_config import MANIFEST
 from .tools import execute_script
+from .tools import _is_in_container
 from .tools import ensure_project_name
 from .tools import update_docker_service
 from .tools import autocleanpaper
@@ -699,8 +700,8 @@ def _do_compose(
 
 
 def _running_in_container():
-    """True when this process runs inside a docker container."""
-    return Path("/.dockerenv").exists()
+    """True when this process runs inside a docker or podman container."""
+    return _is_in_container()
 
 
 def _abort_if_rewriting_from_foreign_container(config, yamlcompose):

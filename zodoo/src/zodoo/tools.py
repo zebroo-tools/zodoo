@@ -3011,7 +3011,8 @@ def fast_file_hash(
 
 
 def _is_in_container():
-    if Path("/.dockerenv").exists():
+    # podman creates /run/.containerenv instead of /.dockerenv
+    if any(Path(x).exists() for x in ("/.dockerenv", "/run/.containerenv")):
         return True
     # Kubernetes (e.g. EKS with containerd and cgroup v2) creates no
     # /.dockerenv and /proc/1/cgroup only shows "0::/", so neither check
