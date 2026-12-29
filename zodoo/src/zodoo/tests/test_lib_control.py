@@ -738,6 +738,7 @@ class _PrebuiltCfg:
         self.ZODOO_REGISTRY_URL = registry
         self.project_name = "unit-test"
         self.HOST_RUN_DIR = None
+        self.verbose = False
 
 
 def test_locate_dockerfile_matches_int_dir_for_float_version(tmp_path):
@@ -780,8 +781,6 @@ def _patch_build_helpers(monkeypatch, lcd):
     monkeypatch.setattr(
         lcd, "__get_cmd", lambda *a, **k: ["docker", "compose"]
     )
-    monkeypatch.setattr(lcd, "_set_default_envs", lambda env: env)
-    monkeypatch.setattr(lcd, "_merge_env_dict", lambda env: env)
     monkeypatch.setattr(lcd, "ensure_project_name", lambda c: None)
     monkeypatch.setattr(lcd, "_is_buildx_available", lambda: True)
 
@@ -804,34 +803,42 @@ def test_build_with_network_retry_returns_on_first_success(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "buildkit, builder",
+    "exported, buildkit, builder",
     [
-        (None, "buildx"),
-        ("1", "buildx"),
-        ("0", "compose"),
-        ("false", "compose"),
+        (None, "1", "buildx"),
+        ("1", "1", "buildx"),
+        ("0", "0", "compose"),
+        ("false", "false", "compose"),
     ],
 )
-def test_build_without_buildkit_does_not_use_bake(
-    monkeypatch, buildkit, builder
+def test_build_honours_the_exported_buildkit_setting(
+    monkeypatch, exported, buildkit, builder
 ):
     """bake always needs BuildKit. With the buildx plugin installed, a build
     against podman died booting the BuildKit container although
     DOCKER_BUILDKIT=0 was exported."""
     import zodoo.lib_control_with_docker as lcd
 
-    seen_cmds = []
+    started = []
 
-    def fake_popen(cmd, **kwargs):
-        seen_cmds.append(list(cmd))
+    def fake_popen(cmd, env=None, **kwargs):
+        started.append((cmd[1], env["DOCKER_BUILDKIT"]))
         return _FakeProc([b"ok\n"], 0)
 
-    monkeypatch.setattr(lcd.subprocess, "Popen", fake_popen)
+    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
+    if exported is not None:
+        monkeypatch.setenv("DOCKER_BUILDKIT", exported)
     _patch_build_helpers(monkeypatch, lcd)
+    for name in (
+        "_check_docker_build_tooling",
+        "_ensure_prebuilt_python_image",
+        "_ensure_base_image_for_build",
+    ):
+        monkeypatch.setattr(lcd, name, lambda *a, **kw: None)
+    monkeypatch.setattr(lcd.subprocess, "Popen", fake_popen)
 
-    env = {} if buildkit is None else {"DOCKER_BUILDKIT": buildkit}
-    lcd._build_with_network_retry(_PrebuiltCfg(None), [], ["odoo"], env)
-    assert [cmd[1] for cmd in seen_cmds] == [builder]
+    lcd.build(None, _PrebuiltCfg(None), platform="linux/amd64")
+    assert started == [(builder, buildkit)]
 
 
 def test_build_with_network_retry_retries_with_no_cache_on_launchpad(

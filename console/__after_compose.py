@@ -33,7 +33,8 @@ def _replace_links(service):
 
     Podman's docker API rejects links ("link is not supported"), which aborts
     `odoo up`. Services on the project network reach each other by name anyway,
-    so only the start order has to be kept.
+    so only the start order has to be kept. An alias in a link would be lost;
+    console uses none.
     """
     depends_on = service.get("depends_on") or {}
     for link in service.pop("links", None) or []:

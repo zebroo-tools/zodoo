@@ -43,7 +43,7 @@ from .cli import cli, pass_config, Commands
 from .lib_clickhelpers import AliasedGroup
 from .odoo_config import MANIFEST
 from .tools import execute_script
-from .tools import _is_in_container
+from .tools import _has_container_marker
 from .tools import ensure_project_name
 from .tools import update_docker_service
 from .tools import autocleanpaper
@@ -699,11 +699,6 @@ def _do_compose(
     )
 
 
-def _running_in_container():
-    """True when this process runs inside a docker or podman container."""
-    return _is_in_container()
-
-
 def _abort_if_rewriting_from_foreign_container(config, yamlcompose):
     """Refuse to rewrite docker-compose.yml with container-internal paths.
 
@@ -720,7 +715,9 @@ def _abort_if_rewriting_from_foreign_container(config, yamlcompose):
     that is what makes a mismatch provable instead of guessed. Nothing to
     compare (no file yet) means nothing to protect against.
     """
-    if not _running_in_container():
+    # Only docker and podman containers: a Kubernetes pod or a plain cgroup hit
+    # does not talk to a docker daemon whose bind mounts could break.
+    if not _has_container_marker():
         return
     if os.getenv("ZODOO_ALLOW_CONTAINER_RECONFIG") == "1":
         return

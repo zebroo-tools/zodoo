@@ -950,7 +950,6 @@ def build(
     build_env = {
         "ODOO_VERSION": config.odoo_version,
         "DOCKER_DEFAULT_PLATFORM": f"linux/{_arch}",
-        "DOCKER_BUILDKIT": os.getenv("DOCKER_BUILDKIT", "1"),
     }
     _build_with_network_retry(config, options, machines, build_env)
 
@@ -1135,10 +1134,7 @@ def _build_with_network_retry(config, options, machines, env):
     )
     # bake always runs on BuildKit, so DOCKER_BUILDKIT=0 rules it out even when
     # the buildx plugin is installed (podman has no BuildKit).
-    buildkit_off = full_env.get("DOCKER_BUILDKIT", "1").lower() in (
-        "0",
-        "false",
-    )
+    buildkit_off = full_env["DOCKER_BUILDKIT"].lower() in ("0", "false")
     use_buildx = not buildkit_off and _is_buildx_available()
 
     def _run(extra_options):

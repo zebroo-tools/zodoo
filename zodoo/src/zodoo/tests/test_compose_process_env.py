@@ -103,30 +103,6 @@ def test_buildkit_can_be_switched_off(
 
 
 @pytest.mark.parametrize("exported, expected", [(None, "1"), ("0", "0")])
-def test_buildkit_setting_reaches_the_build(monkeypatch, exported, expected):
-    from zodoo import lib_control_with_docker as lcd
-
-    monkeypatch.delenv("DOCKER_BUILDKIT", raising=False)
-    if exported is not None:
-        monkeypatch.setenv("DOCKER_BUILDKIT", exported)
-    for name in (
-        "_check_docker_build_tooling",
-        "_ensure_prebuilt_python_image",
-        "_ensure_base_image_for_build",
-    ):
-        monkeypatch.setattr(lcd, name, lambda *a, **kw: None)
-    seen = []
-    monkeypatch.setattr(
-        lcd,
-        "_build_with_network_retry",
-        lambda config, options, machines, env: seen.append(env),
-    )
-    config = SimpleNamespace(verbose=False, odoo_version="17.0")
-    lcd.build(None, config, platform="linux/amd64")
-    assert seen[0]["DOCKER_BUILDKIT"] == expected
-
-
-@pytest.mark.parametrize("exported, expected", [(None, "1"), ("0", "0")])
 def test_buildkit_setting_reaches_compose_config(
     monkeypatch, exported, expected
 ):

@@ -224,12 +224,15 @@ Give every instance its own unix user with
 `podman-restart.service` of Podman 4.9 only starts containers with `always`.
 Enable the unit for the user (`systemctl --user enable podman-restart.service`)
 and add a drop-in, e.g.
-`/etc/systemd/user/podman-restart.service.d/unless-stopped.conf`:
+`/etc/systemd/user/podman-restart.service.d/unless-stopped.conf`. The empty
+`ExecStop=` drops the original stop command. That one fails when no container
+has the policy `always`, and systemd would then skip the next one:
 
 ```ini
 [Service]
 ExecStart=/usr/bin/podman $LOGGING start --all --filter restart-policy=unless-stopped
-ExecStop=/bin/sh -c '/usr/bin/podman $LOGGING stop $(/usr/bin/podman container ls --filter restart-policy=unless-stopped -q)'
+ExecStop=
+ExecStop=/usr/bin/podman $LOGGING stop --filter restart-policy=always --filter restart-policy=unless-stopped
 ```
 
 **Hide the processes of other users.** Mount `/proc` with `hidepid` in

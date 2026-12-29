@@ -295,6 +295,28 @@ class TestOwnDaemonForCronjobs:
             {"${DOCKER_DATA_ROOT}"} if mounts_data_root else None
         )
 
+    def test_defaults_do_not_need_the_cronjobs_service(self, tmp_path):
+        """The defaults live in cronjobs/default.settings; the other services
+        need them with RUN_CRONJOBS=0 as well."""
+        (tmp_path / "home").mkdir()
+        user = tmp_path / "home" / "settings"
+        user.write_text("RUN_CRONJOBS=0\n")
+        config = SimpleNamespace(
+            dirs={"odoo_home": tmp_path / "home", "images": REPO_ROOT},
+            files={},
+            restrict={"settings": [user]},
+            verbose=False,
+        )
+        out = tmp_path / "merged"
+        out.touch()
+        settings_mod._make_settings_file(
+            out, settings_mod._collect_settings_files(config)
+        )
+        merged = out.read_text().splitlines()
+        assert "RUN_CRONJOBS=0" in merged
+        assert "DOCKER_SOCKET=/var/run/docker.sock" in merged
+        assert "DOCKER_DATA_ROOT=/var/lib/docker" in merged
+
 
 @pytest.mark.parametrize("rootless", ["0", "1"])
 def test_console_has_no_links_with_a_rootless_daemon(rootless, monkeypatch):

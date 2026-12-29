@@ -1,3 +1,17 @@
 type: feature
-description: "Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst, Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md. Auch mit Docker neu: DOCKER_BUILDKIT aus der Umgebung gilt jetzt (bisher immer 1), abweichende DOCKER_SOCKET/DOCKER_DATA_ROOT wirken auch in coding, console, cronjobshell, dashboard, robot und vscode, und odoo pgbackrest verify funktioniert mit verschlüsseltem Repository"
+description: |
+  Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst.
+  Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md, Abschnitt „Rootless Podman“.
+
+  Das ist auch mit Docker neu, so lässt es sich prüfen:
+
+  - `DOCKER_BUILDKIT=0 odoo build` baut jetzt ohne BuildKit. Erwartet: Der Build läuft mit
+    `docker compose build` durch. Bisher galt immer 1. Ohne die Variable bleibt es bei `docker buildx bake`.
+  - Eigene Werte für `DOCKER_SOCKET` und `DOCKER_DATA_ROOT` gelten auch in coding, console, cronjobshell,
+    dashboard, robot und vscode. Nach `odoo reload` stehen sie bei diesen Diensten in der erzeugten
+    docker-compose.yml, nach `odoo up -d` sind sie eingebunden.
+  - Unter rootless Docker oder Podman nach dem Update einmal `odoo reload` und `odoo up -d` ausführen.
+    Die sechs Dienste sprechen dann mit dem Daemon des Benutzers. console startet dort mit `depends_on`
+    statt `links`.
+  - `odoo pgbackrest verify` läuft auch mit verschlüsseltem Repository durch. Bisher: Abbruch mit Fehler 37.
 breaking: false
