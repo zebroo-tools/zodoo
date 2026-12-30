@@ -1369,6 +1369,12 @@ def update(
 
                 start_update_blocking_roles(config)
 
+        # Host only: inside a container the build context is not available.
+        if is_docker_available() and not dry_run and not _is_in_container():
+            from .lib_offsite import build_missing_offsite_image
+
+            build_missing_offsite_image(config)
+
         click.secho(
             f"Update done at {date} - duration {duration}s", fg="yellow"
         )

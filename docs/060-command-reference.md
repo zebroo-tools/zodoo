@@ -97,6 +97,9 @@ Limits:
 
 Build Docker images locally. Required after Dockerfile changes.
 
+With `RUN_OFFSITE=1`, a build of selected machines (`odoo build odoo`) also
+builds the [offsite](150-offsite-backup.md) image if it does not exist yet.
+
 ### `odoo kill`
 
 Force-kill all containers.
@@ -542,6 +545,10 @@ Update installed modules. Without arguments, updates all modules listed in MANIF
 odoo update               # update all
 odoo update sale account  # update specific modules
 ```
+
+With `RUN_OFFSITE=1`, an update also builds the
+[offsite](150-offsite-backup.md) image if it does not exist. If that build
+fails, the update still succeeds and prints the problem in red.
 
 The output of the last run is in `./update.log`. Every run is also recorded in
 the [command log](#command-log-odoo-commandslog).

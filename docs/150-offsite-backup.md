@@ -122,6 +122,11 @@ odoo reload && odoo build offsite
 odoo offsite backup          # first run, creates the repository
 ```
 
+The nightly run needs the offsite image to exist; it never builds it. No
+long-running container uses the image, so `docker image prune -a` removes it.
+`odoo build` and `odoo update` build it again if it is missing. Until then every
+offsite command aborts and names the fix (`odoo build offsite`).
+
 On first contact there is no server certificate on the machine yet. It is
 fetched, pinned to `$HOST_RUN_DIR/offsite/rest-server.crt` and its fingerprint
 printed — the same trust-on-first-use as `ssh accept-new`. Any later change
@@ -608,6 +613,7 @@ location and at the integrity of the history.
 
 | Symptom                                               | Cause / fix                                                                                                                                         |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `The offsite image … does not exist`                  | Run `odoo build offsite` on the host as the project user. Nothing is backed up until then.                                                          |
 | `OFFSITE_REPO is empty`                               | No target configured. Run `odoo offsite register`.                                                                                                  |
 | `OFFSITE_REST_USER is empty`                          | Area credentials missing — the registration never completed.                                                                                        |
 | restic refuses the connection / certificate error     | `rest-server.crt` missing or the server certificate changed. Re-run `register`; if the fingerprint really changed, find out why before trusting it. |

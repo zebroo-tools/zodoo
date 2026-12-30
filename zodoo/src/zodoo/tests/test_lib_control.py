@@ -2154,3 +2154,54 @@ def test_ensure_prebuilt_no_push_without_any_credentials_for_push_host(
         [str(images / "python_prebuilt" / "build.sh"), "3.13.13"]
     ]
     assert logins == []
+
+
+# ---------------------------------------------------------------------------
+# build: missing offsite image
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "args,missing,expected",
+    [
+        (["odoo"], True, ["odoo", "offsite"]),
+        (["odoo"], False, ["odoo"]),
+        (["offsite"], True, ["offsite"]),
+        ([], True, ["odoo", "offsite"]),
+    ],
+)
+def test_build_includes_a_missing_offsite_image(
+    monkeypatch, tmp_path, args, missing, expected
+):
+    from zodoo import lib_control_with_docker
+    from zodoo import lib_docker_registry
+    from zodoo import lib_offsite
+    from zodoo import lib_requirements_guard
+
+    compose = tmp_path / "docker-compose.yml"
+    compose.write_text(
+        "services:\n  odoo:\n    build: ./odoo\n"
+        "  offsite:\n    build: ./offsite\n"
+        "  redis:\n    image: redis\n"
+    )
+    settings = tmp_path / "settings"
+    settings.write_text("RUN_APT_CACHER=0\n")
+    built = []
+    monkeypatch.setattr(
+        lib_control_with_docker,
+        "build",
+        lambda ctx, cfg, machines, *a, **kw: built.extend(machines),
+    )
+    monkeypatch.setattr(
+        lib_offsite, "offsite_image_needs_build", lambda cfg: missing
+    )
+    monkeypatch.setattr(
+        lib_requirements_guard, "ensure_requirements_current", lambda *a: None
+    )
+    monkeypatch.setattr(
+        lib_docker_registry, "disable_keychain_credential_store", lambda: None
+    )
+    cfg = FakeConfig(files={"docker_compose": compose, "settings": settings})
+    res = _invoke(
+        mod.build, cfg, args + ["--no-zodoo-pull", "--no-zodoo-push"]
+    )
+    assert res.exit_code == 0, res.output
+    assert built == expected
