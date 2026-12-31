@@ -1,5 +1,10 @@
 # Changelog
 
+## 12.29.0
+
+- **Feature**: odoo backup show-dumps --json: Liste der Sicherungen maschinenlesbar (Name, Pfad, Größe in Bytes, Änderungszeit, Alter in Sekunden), z. B. für den Download im Hosting-Shop
+
+
 ## 12.28.1
 
 - **Fix**: Fehlt das Image für die Offsite-Sicherung, brechen alle Befehle unter `odoo offsite` sofort ab und nennen die Abhilfe: `odoo build offsite` auf dem Host als Projektnutzer. Bisher erschien nachts nur ein Build-Fehler aus dem Cronjob-Container.

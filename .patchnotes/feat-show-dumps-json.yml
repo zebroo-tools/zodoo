@@ -1,3 +1,0 @@
-type: feature
-description: "odoo backup show-dumps --json: Liste der Sicherungen maschinenlesbar (Name, Pfad, Größe in Bytes, Änderungszeit, Alter in Sekunden), z. B. für den Download im Hosting-Shop"
-breaking: false
