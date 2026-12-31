@@ -704,6 +704,17 @@ def build(
         for service in compose["services"]:
             if compose["services"][service].get("build"):
                 machines.append(service)
+    elif "offsite" not in machines:
+        from .lib_offsite import offsite_image_needs_build
+
+        # `odoo build odoo` is the usual call after an upgrade and would leave
+        # the nightly backup without its image.
+        if offsite_image_needs_build(config):
+            click.secho(
+                "The offsite image is missing - building it as well.",
+                fg="yellow",
+            )
+            machines = list(machines) + ["offsite"]
 
     # --repair-zodoo-registry is the friendly entry point: ignore the
     # (possibly corrupt) registry copy, rebuild locally, and overwrite it.
