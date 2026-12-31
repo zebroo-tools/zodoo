@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.28.1
+
+- **Fix**: Fehlt das Image für die Offsite-Sicherung, brechen alle Befehle unter `odoo offsite` sofort ab und nennen die Abhilfe: `odoo build offsite` auf dem Host als Projektnutzer. Bisher erschien nachts nur ein Build-Fehler aus dem Cronjob-Container.
+
+  Bei `RUN_OFFSITE=1` bauen `odoo build <Maschine>` und `odoo update` das fehlende Image mit. Zum Testen das Image `<projekt>-offsite` löschen, `odoo offsite backup` aufrufen (Abbruch mit Meldung), danach `odoo update <modul>` (Image ist wieder da).
+
+
 ## 12.28.0
 
 - **Feature**: Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst. Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md, Abschnitt „Rootless Podman“.
