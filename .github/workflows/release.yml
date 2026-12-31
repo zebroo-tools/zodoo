@@ -55,7 +55,11 @@ jobs:
         # directory exists in cwd, breaking the inject.
         working-directory: ${{ runner.temp }}
         run: |
-          pipx inject zodoo pytest pytest-cov
+          # Nur pytest-cov: pytest kommt schon als Abhaengigkeit aus
+          # zodoo/src/zodoo/requirements.txt mit. Seit pipx 1.8 bricht ein
+          # zweites `pipx inject ... pytest` mit "already installed without
+          # a recorded source" ab (Exit 1) - so blieb der Release-Lauf rot.
+          pipx inject zodoo pytest-cov
 
       - name: Run unit tests
         working-directory: zodoo/src

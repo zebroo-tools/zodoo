@@ -7,6 +7,18 @@ ODOO_ADMIN_PASSWORD=JJASD21adsm2n124DSASDzxzn$!##''';asdasdADS":2149!4@*ADS
 QUEUEJOBS_MAX_AGE_BEFORE_RESTART_MINUTES=120
 INTERNAL_ODOO_PORT=8069
 INTERNAL_ODOO_HOST=odoo
+
+# Web handover (`odoo handover`, `odoo restart --zero-downtime`): a second web
+# process starts next to the running one, the proxy switches over, the old one
+# stops. The second process listens on http_port/gevent_port + this offset.
+ODOO_HANDOVER_PORT_OFFSET=100
+# How long the new web process may take until /web/login answers.
+ODOO_HANDOVER_READY_TIMEOUT_S=300
+# Seconds after the switch before the old process is drained (the proxy
+# re-reads the switch file once per second).
+ODOO_HANDOVER_SWITCH_WAIT_S=3
+# How long the old process may finish open HTTP requests before it is stopped.
+ODOO_HANDOVER_DRAIN_TIMEOUT_S=120
 CHANGE_POSTGRES_OWNER_TO_ODOO=1
 
 RUN_ODOO_CRONJOBS=1

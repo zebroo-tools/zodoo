@@ -165,7 +165,11 @@ separate setting for it. Remember to keep `addons_paths` in step, since the
 
 ## OCA addons
 
-OCA modules are managed via gimera. Add the desired OCA repo to `addons_paths` (uncomment in template), then run:
+OCA modules are managed via gimera. A project created with `odoo init` already
+lists every folder that the template's `gimera.yml` pulls in (for example
+`addons_OCA/queue`, `addons_tools/anonymize`, `addons_tools/cleardb`) in
+`addons_paths`. When you add another OCA repo to `gimera.yml`, add its folder to
+`addons_paths` as well, then run:
 
 ```bash
 gimera apply

@@ -26,7 +26,31 @@ from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
 
 SOCKET_PATH = "/var/run/zodoo-supervisor.sock"
-CLIENT_VERBS = ("status", "restart", "start", "stop", "shutdown")
+# Web handover verbs: start a second web process next to the running one,
+# switch the proxy to it, then retire the old one. Each step is its own verb
+# so a caller can stop in between (e.g. scan new modules before the switch);
+# `handover` runs standby + switch + retire in one go.
+HANDOVER_VERBS = (
+    "standby",
+    "scan-modules",
+    "switch",
+    "retire",
+    "abort",
+    "handover",
+)
+CLIENT_VERBS = (
+    "status",
+    "restart",
+    "start",
+    "stop",
+    "shutdown",
+) + HANDOVER_VERBS
+# Read by the proxy (odoo/proxy/template.lua, as
+# /var/proxy_exchange/odoo_port_offset): the port offset of the web slot
+# that gets the traffic. 0 = slot a (the ports from the odoo config).
+PROXY_EXCHANGE_DIR = Path("/var/run/proxy_exchange")
+PORT_OFFSET_FILE = PROXY_EXCHANGE_DIR / "odoo_port_offset"
+WEB_SLOTS = ("a", "b")
 ZODOO_PYTHON = os.environ.get(
     "ZODOO_PYTHON", "/opt/zodoo_pipx/venvs/zodoo/bin/python3"
 )
@@ -169,6 +193,11 @@ class Role:
         self.respawn_requested = False
         self._log_thread = None
         self._lock = threading.Lock()
+
+    @property
+    def slot(self):
+        """Web slot (a/b) of this role; see _web_role_for_slot."""
+        return self.spec["env"].get("ZODOO_WEB_SLOT", "a")
 
     def spawn(self):
         with self._lock:
@@ -331,11 +360,354 @@ class Role:
         }
 
 
+# ---------------------------------------------------------------------
+# Web handover helpers
+# ---------------------------------------------------------------------
+
+
+def _env_int(key, default):
+    value = os.environ.get(key, "").strip()
+    if not value:
+        return default
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"{key} must be an integer, got {value!r}")
+
+
+def _other_slot(slot):
+    return "b" if slot == "a" else "a"
+
+
+def _slot_offset(slot):
+    """Port offset of a web slot. Slot a uses the ports from the odoo
+    config, slot b the same ports + ODOO_HANDOVER_PORT_OFFSET."""
+    if slot == "a":
+        return 0
+    offset = _env_int("ODOO_HANDOVER_PORT_OFFSET", 100)
+    if offset <= 0:
+        raise ValueError("ODOO_HANDOVER_PORT_OFFSET must be > 0")
+    return offset
+
+
+def _web_http_port(slot):
+    return _env_int("INTERNAL_ODOO_PORT", 8069) + _slot_offset(slot)
+
+
+def _web_role_for_slot(slot, standby=False):
+    """A web Role that listens on the ports of `slot`.
+
+    The role name ends up in ZODOO_ROLE and therefore in the pidfile name
+    (/tmp/odoo.<role>.pid): both web processes must have their own pidfile,
+    otherwise the new one kills the old one at startup (kill_odoo).
+    ZODOO_WEB_STANDBY keeps the new process from touching the proxy warmup
+    gate — the old process still serves the traffic.
+    """
+    spec = dict(ROLES["web"])
+    env = dict(spec["env"])
+    env["ZODOO_WEB_SLOT"] = slot
+    env["ZODOO_WEB_PORT_OFFSET"] = str(_slot_offset(slot))
+    if standby:
+        env["ZODOO_WEB_STANDBY"] = "1"
+    spec["env"] = env
+    return Role("web" if slot == "a" else "web-b", spec)
+
+
+def _write_port_offset(offset, path=None):
+    path = Path(path or PORT_OFFSET_FILE)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(f"{offset}\n")
+    tmp.chmod(0o644)
+    # rename: the proxy never reads a half-written file
+    tmp.replace(path)
+
+
+def _wait_http_ready(port, timeout, is_alive):
+    """Poll the warmup path on `port` until it answers 200.
+
+    Returns (True, None) or (False, reason). Stops early when the process
+    died — no point in waiting the full timeout for a crashed odoo-bin.
+    """
+    import urllib.request
+
+    path = os.environ.get("ODOO_WARMUP_PATH") or "/web/login"
+    if not path.startswith("/"):
+        path = "/" + path
+    url = f"http://127.0.0.1:{port}{path}"
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        if not is_alive():
+            return False, "the new web process exited"
+        try:
+            with urllib.request.urlopen(url, timeout=30) as resp:
+                if resp.status == 200:
+                    return True, None
+                last = f"HTTP {resp.status}"
+        except Exception as ex:
+            last = str(ex)
+        time.sleep(1.0)
+    return False, f"{url} not ready after {timeout}s: {last}"
+
+
+def _established_connections(port, proc=Path("/proc")):
+    """Number of ESTABLISHED TCP connections whose local port is `port`.
+
+    These are the requests the old web process is still answering. The
+    proxy opens a new upstream connection per request, so the count drops
+    to 0 once the in-flight requests are done.
+    """
+    count = 0
+    for name in ("net/tcp", "net/tcp6"):
+        try:
+            lines = (proc / name).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 4 or parts[3] != "01":  # 01 = ESTABLISHED
+                continue
+            try:
+                local_port = int(parts[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            if local_port == port:
+                count += 1
+    return count
+
+
+def _wait_drained(port, timeout, wait=time.sleep):
+    """Wait until no request is open on `port`. Returns the number of
+    connections that were still open when the timeout hit (0 = drained)."""
+    deadline = time.time() + timeout
+    while True:
+        open_conns = _established_connections(port)
+        if not open_conns or time.time() >= deadline:
+            return open_conns
+        wait(1.0)
+
+
+# Runs ir.module.module.update_list() in an isolated odoo-shell subprocess.
+# ZODOO_ROLE gives it its own pidfile name, so nothing here can touch the
+# pidfile of a running web process.
+SCAN_MODULES_CMD = (
+    "import sys; sys.path.insert(0, '/odoolib'); "
+    "from tools import _run_shell_cmd; "
+    "sys.exit(_run_shell_cmd("
+    "\"env['ir.module.module'].update_list(); env.cr.commit()\"))"
+)
+
+
 class Supervisor:
     def __init__(self):
         self.roles = {n: Role(n, s) for n, s in ROLES.items()}
         self._shutdown = threading.Event()
         self._sock = None
+        # Web handover state. `standby`: started, not yet switched to.
+        # `retiring`: switched away from, still finishing its requests.
+        self.standby = None
+        self.retiring = None
+        self._handover_lock = threading.Lock()
+
+    @property
+    def web_slot(self):
+        return self.roles["web"].slot
+
+    # ------------------------------------------------------------------
+    # Web handover
+    # ------------------------------------------------------------------
+
+    def handover_status(self):
+        return {
+            "web_slot": self.web_slot,
+            "web_port": _web_http_port(self.web_slot),
+            "standby": self.standby.status() if self.standby else None,
+            "retiring": self.retiring.status() if self.retiring else None,
+        }
+
+    def handover_standby(self):
+        if self.standby is not None:
+            return {
+                "ok": False,
+                "error": "a standby web process exists already — "
+                "run switch or abort",
+            }
+        if self.retiring is not None:
+            return {
+                "ok": False,
+                "error": "the last handover is not finished — run retire "
+                "or abort",
+            }
+        if not PROXY_EXCHANGE_DIR.exists():
+            return {
+                "ok": False,
+                "error": f"{PROXY_EXCHANGE_DIR} is not mounted — without "
+                "the zodoo proxy there is nothing to switch",
+            }
+        web = self.roles["web"]
+        if not (web.want_running and web.is_alive()):
+            return {"ok": False, "error": "the web role is not running"}
+        slot = _other_slot(web.slot)
+        role = _web_role_for_slot(slot, standby=True)
+        port = _web_http_port(slot)
+        _log(f"[handover] standby: starting web slot {slot} on port {port}")
+        self.standby = role
+        role.spawn()
+        ok, reason = _wait_http_ready(
+            port,
+            _env_int("ODOO_HANDOVER_READY_TIMEOUT_S", 300),
+            role.is_alive,
+        )
+        if not ok:
+            _log(f"[handover] standby failed: {reason}")
+            role.stop()
+            self.standby = None
+            return {"ok": False, "error": f"standby failed: {reason}"}
+        _log(f"[handover] standby: slot {slot} answers on port {port}")
+        return {
+            "ok": True,
+            "msg": f"standby web slot {slot} ready on port {port}",
+        }
+
+    def handover_scan_modules(self):
+        _log("[handover] scanning addons paths (update_list)")
+        env = dict(os.environ)
+        env["ZODOO_ROLE"] = "scan-modules"
+        rc = subprocess.run(
+            [ZODOO_PYTHON, "-c", SCAN_MODULES_CMD], cwd="/opt/src", env=env
+        ).returncode
+        if rc:
+            return {"ok": False, "error": f"update_list failed (rc={rc})"}
+        return {"ok": True, "msg": "module list updated"}
+
+    def _route_to(self, slot):
+        _write_port_offset(_slot_offset(slot))
+        # The proxy re-reads the file at most once per second.
+        self._shutdown.wait(_env_int("ODOO_HANDOVER_SWITCH_WAIT_S", 3))
+
+    def handover_switch(self):
+        new = self.standby
+        if new is None or not new.is_alive():
+            return {
+                "ok": False,
+                "error": "no running standby web process — run standby first",
+            }
+        old = self.roles["web"]
+        _log(f"[handover] switch: proxy → web slot {new.slot}")
+        self._route_to(new.slot)
+        # Order matters: old must not be respawned by the supervise loop
+        # once it is out of self.roles and gets stopped by retire.
+        old.want_running = False
+        new.want_running = True
+        # From now on it is the active web role: a later respawn (crash,
+        # `odoo update`) must gate the proxy like any web start.
+        new.spec["env"].pop("ZODOO_WEB_STANDBY", None)
+        self.roles["web"] = new
+        self.standby = None
+        self.retiring = old
+        return {
+            "ok": True,
+            "msg": f"proxy switched to web slot {new.slot} "
+            f"(port {_web_http_port(new.slot)})",
+        }
+
+    def _drain_and_stop(self, role):
+        port = _web_http_port(role.slot)
+        left = _wait_drained(
+            port, _env_int("ODOO_HANDOVER_DRAIN_TIMEOUT_S", 120)
+        )
+        if left:
+            _log(
+                f"[handover] {left} request(s) still open on port {port} "
+                f"after the drain timeout — stopping anyway"
+            )
+        role.stop()
+        return left
+
+    def handover_retire(self):
+        old = self.retiring
+        if old is None:
+            return {"ok": True, "noop": True, "msg": "nothing to retire"}
+        _log(f"[handover] retire: draining web slot {old.slot}")
+        left = self._drain_and_stop(old)
+        self.retiring = None
+        # Cron and queue job workers still run the old code; restart them.
+        # They serve no HTTP traffic, a short gap there is not a downtime.
+        restarted = []
+        for name in ("cronjobs", "queuejobs"):
+            role = self.roles[name]
+            if role.want_running and role.is_alive():
+                role.stop()
+                role.backoff = BACKOFF_INITIAL
+                role.spawn()
+                restarted.append(name)
+        msg = f"web slot {old.slot} stopped"
+        if left:
+            msg += f" ({left} request(s) cut off after drain timeout)"
+        if restarted:
+            msg += f"; restarted {', '.join(restarted)}"
+        return {"ok": True, "msg": msg}
+
+    def handover_abort(self):
+        if self.standby is not None:
+            role, self.standby = self.standby, None
+            role.stop()
+            return {"ok": True, "msg": f"standby web slot {role.slot} stopped"}
+        if self.retiring is not None:
+            old, new = self.retiring, self.roles["web"]
+            if not old.is_alive():
+                return {
+                    "ok": False,
+                    "error": f"web slot {old.slot} is not running any "
+                    "more — cannot switch back",
+                }
+            _log(f"[handover] abort: proxy back → web slot {old.slot}")
+            self._route_to(old.slot)
+            new.want_running = False
+            old.want_running = True
+            self.roles["web"] = old
+            self.retiring = None
+            self._drain_and_stop(new)
+            return {
+                "ok": True,
+                "msg": f"switched back to web slot {old.slot}",
+            }
+        return {"ok": True, "noop": True, "msg": "no handover in progress"}
+
+    def handover(self, scan_modules=False):
+        steps = [self.handover_standby]
+        if scan_modules:
+            steps.append(self.handover_scan_modules)
+        steps += [self.handover_switch, self.handover_retire]
+        msgs = []
+        for step in steps:
+            reply = step()
+            if not reply.get("ok"):
+                if self.standby is not None:
+                    self.handover_abort()
+                reply["error"] = "; ".join(msgs + [reply["error"]])
+                return reply
+            msgs.append(reply["msg"])
+        return {"ok": True, "msg": "; ".join(msgs)}
+
+    def _handle_handover(self, verb, arg):
+        if not self._handover_lock.acquire(blocking=False):
+            return {"ok": False, "error": "another handover step is running"}
+        try:
+            if verb == "handover":
+                return self.handover(scan_modules=(arg == "scan-modules"))
+            return {
+                "standby": self.handover_standby,
+                "scan-modules": self.handover_scan_modules,
+                "switch": self.handover_switch,
+                "retire": self.handover_retire,
+                "abort": self.handover_abort,
+            }[verb]()
+        except Exception as ex:
+            _log(f"[handover] {verb} failed: {ex}")
+            return {"ok": False, "error": f"{verb} failed: {ex}"}
+        finally:
+            self._handover_lock.release()
 
     # ------------------------------------------------------------------
     # Role lifecycle
@@ -428,8 +800,8 @@ class Supervisor:
     def shutdown_all(self):
         self._shutdown.set()
         threads = []
-        for role in self.roles.values():
-            if role.is_alive():
+        for role in list(self.roles.values()) + [self.standby, self.retiring]:
+            if role is not None and role.is_alive():
                 t = threading.Thread(target=role.stop)
                 t.start()
                 threads.append(t)
@@ -451,7 +823,11 @@ class Supervisor:
             return {
                 "ok": True,
                 "roles": [r.status() for r in self.roles.values()],
+                "handover": self.handover_status(),
             }
+
+        if verb in HANDOVER_VERBS:
+            return self._handle_handover(verb, arg)
 
         if verb == "shutdown":
             threading.Thread(target=self.shutdown_all, daemon=True).start()
@@ -536,15 +912,22 @@ class Supervisor:
                 continue
             except OSError:
                 break
-            try:
-                conn.settimeout(5.0)
-                data = conn.recv(4096).decode("utf-8", "replace")
-                reply = self._handle_cmd(data)
-                conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
-            except Exception as ex:
-                _log(f"socket handler error: {ex}")
-            finally:
-                conn.close()
+            # One thread per connection: a handover step takes minutes and
+            # must not block `status` and the other verbs meanwhile.
+            threading.Thread(
+                target=self._serve_conn, args=(conn,), daemon=True
+            ).start()
+
+    def _serve_conn(self, conn):
+        try:
+            conn.settimeout(5.0)
+            data = conn.recv(4096).decode("utf-8", "replace")
+            reply = self._handle_cmd(data)
+            conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+        except Exception as ex:
+            _log(f"socket handler error: {ex}")
+        finally:
+            conn.close()
 
     # ------------------------------------------------------------------
     # Signals
@@ -604,6 +987,15 @@ class Supervisor:
                 )
                 _serve_error_page()
                 return
+
+        # A fresh container always starts web slot a: route the proxy there,
+        # a slot-b offset left over from a handover before the restart would
+        # point it at a port nobody listens on.
+        if PROXY_EXCHANGE_DIR.exists():
+            try:
+                _write_port_offset(0)
+            except OSError as e:
+                _log(f"  ▸ could not reset {PORT_OFFSET_FILE}: {e}")
 
         threading.Thread(target=self._socket_server, daemon=True).start()
         _prepare_shared()
@@ -726,6 +1118,15 @@ def _client(argv):
         print(f"error: {data.get('error', 'unknown')}", file=sys.stderr)
         return 1
     if argv[0] == "status":
+        handover = data.get("handover") or {}
+        if handover:
+            print(
+                f"web slot {handover['web_slot']} (port {handover['web_port']})"
+            )
+        for key in ("standby", "retiring"):
+            r = handover.get(key)
+            if r:
+                print(f"{key:<12} {r['name']:<8} pid={r.get('pid')}")
         for r in data.get("roles", []):
             state = "running" if r["alive"] else "stopped"
             if r["want_running"]:

@@ -13,6 +13,7 @@ and keeps the host side chowning to the real host user. Found on a pool VM
 with one unix user per instance, 25.09.2026.
 """
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -261,3 +262,94 @@ class TestOwnDaemonForCronjobs:
         text = (REPO_ROOT / "cronjobs" / "default.settings").read_text()
         assert "DOCKER_SOCKET=/var/run/docker.sock" in text.splitlines()
         assert "DOCKER_DATA_ROOT=/var/lib/docker" in text.splitlines()
+
+    @pytest.mark.parametrize(
+        "path, mounts_data_root",
+        [
+            ("coding/docker-compose.yml", False),
+            ("console/docker-compose.yml", True),
+            ("console/docker-compose.run_devmode.yml", False),
+            ("cronjobshell/docker-compose.yml", True),
+            ("dashboard/docker-compose.yml", False),
+            ("robot/docker-compose.yml", True),
+            ("vscode/docker-compose.yml", True),
+        ],
+    )
+    def test_other_services_mount_the_configured_daemon(
+        self, path, mounts_data_root
+    ):
+        """These had the root daemon's paths hard-wired, too."""
+        import yaml
+
+        yml = yaml.safe_load((REPO_ROOT / path).read_text())
+        sources = {}
+        for service in yml["services"].values():
+            for volume in service.get("volumes") or []:
+                source, _, target = str(volume).rpartition(":")
+                if target == "ro":
+                    source, _, target = source.rpartition(":")
+                sources.setdefault(target, set()).add(source)
+
+        assert sources["/var/run/docker.sock"] == {"${DOCKER_SOCKET}"}
+        assert sources.get("/var/lib/docker") == (
+            {"${DOCKER_DATA_ROOT}"} if mounts_data_root else None
+        )
+
+    def test_defaults_do_not_need_the_cronjobs_service(self, tmp_path):
+        """The defaults live in cronjobs/default.settings; the other services
+        need them with RUN_CRONJOBS=0 as well."""
+        (tmp_path / "home").mkdir()
+        user = tmp_path / "home" / "settings"
+        user.write_text("RUN_CRONJOBS=0\n")
+        config = SimpleNamespace(
+            dirs={"odoo_home": tmp_path / "home", "images": REPO_ROOT},
+            files={},
+            restrict={"settings": [user]},
+            verbose=False,
+        )
+        out = tmp_path / "merged"
+        out.touch()
+        settings_mod._make_settings_file(
+            out, settings_mod._collect_settings_files(config)
+        )
+        merged = out.read_text().splitlines()
+        assert "RUN_CRONJOBS=0" in merged
+        assert "DOCKER_SOCKET=/var/run/docker.sock" in merged
+        assert "DOCKER_DATA_ROOT=/var/lib/docker" in merged
+
+
+@pytest.mark.parametrize("rootless", ["0", "1"])
+def test_console_has_no_links_with_a_rootless_daemon(rootless, monkeypatch):
+    """Podman rejects container links; the default compose file stays as it is."""
+    source = (
+        Path(__file__).resolve().parents[4] / "console" / "__after_compose.py"
+    )
+    if not source.exists():
+        pytest.skip(f"{source} not available")
+    spec = importlib.util.spec_from_file_location(
+        "console_after_compose", source
+    )
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    monkeypatch.setattr(hook.shutil, "copy", lambda *a: None)
+
+    console = {"links": ["proxy"], "volumes": []}
+    hook.after_compose(
+        None,
+        {
+            "DOCKER_ROOTLESS": rootless,
+            "ODOO_IMAGES": "/i",
+            "HOST_RUN_DIR": "/r",
+        },
+        {"services": {"console": console}},
+        {"tools": SimpleNamespace(sync_folder=lambda *a, **k: None)},
+    )
+
+    if rootless == "1":
+        assert "links" not in console
+        assert console["depends_on"] == {
+            "proxy": {"condition": "service_started", "required": True}
+        }
+    else:
+        assert console["links"] == ["proxy"]
+        assert "depends_on" not in console

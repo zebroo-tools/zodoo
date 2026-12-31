@@ -507,8 +507,10 @@ def ensure_base_image(
     cmd += _docker_build_args(config, inputs)
     cmd += [str(context)]
 
+    from .tools import DOCKER_BUILDKIT_DEFAULT
+
     env = dict(os.environ)
-    env.setdefault("DOCKER_BUILDKIT", "1")
+    env.setdefault("DOCKER_BUILDKIT", DOCKER_BUILDKIT_DEFAULT)
 
     proc = subprocess.run(cmd, env=env)
     if proc.returncode != 0:

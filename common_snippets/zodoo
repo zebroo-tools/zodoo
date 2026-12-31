@@ -35,10 +35,8 @@ RUN SITE_PACKAGES="$(ls -d $ZODOO_ENV_DIR/lib/python*/site-packages)" && \
 
 # Wrapper at $ZODOO_ENV_DIR/bin/odoo — invokes zodoo as a module so it works
 # both for mounted (standard) and baked (bakery) /opt/zodoo.
-RUN cat > "$ZODOO_ENV_DIR/bin/odoo" <<'WRAPPER' && chmod +x "$ZODOO_ENV_DIR/bin/odoo"
-#!/bin/bash
-exec "/opt/zodoo_pipx/venvs/zodoo/bin/python3" -m zodoo "$@"
-WRAPPER
+# printf instead of a heredoc: the builder of podman 4.9 does not know heredocs.
+RUN printf '%s\n' '#!/bin/bash' 'exec "/opt/zodoo_pipx/venvs/zodoo/bin/python3" -m zodoo "$@"' > "$ZODOO_ENV_DIR/bin/odoo" && chmod +x "$ZODOO_ENV_DIR/bin/odoo"
 
 RUN \
 export HOME=/root && \

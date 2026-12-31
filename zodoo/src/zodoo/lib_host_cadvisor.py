@@ -55,7 +55,9 @@ LABEL = "zodoo.cadvisor.spec"
 # overlay2/zfs) findet v0.52 die Container zwar, kann sie aber nicht anlegen
 # ("failed to identify the read-write layer ID") -- gleiches Bild, leere
 # Panels. v0.54 kann den Store; getestet mit v0.55.1 auf overlayfs und zfs.
-ABBILD = "gcr.io/cadvisor/cadvisor:v0.55.1"
+# Since v0.56 cadvisor is published on ghcr.io only (gcr.io stops at
+# v0.55.1), and it needs Docker Engine 25.0 or newer.
+ABBILD = "ghcr.io/google/cadvisor:v0.61.1"
 
 # Dieselben Argumente wie zuvor im Stapel der Instanz, siehe
 # dashboard/docker-compose.yml und CHANGELOG zu v11.4.x:

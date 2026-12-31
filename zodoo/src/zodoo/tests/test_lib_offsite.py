@@ -14,6 +14,7 @@ expensive:
 from __future__ import annotations
 
 import json
+import subprocess
 
 import click
 import pytest
@@ -338,7 +339,9 @@ def test_wo_configured_needs_both_url_and_recipient():
         FakeConfig(OFFSITE_WO_URL="", OFFSITE_WO_RECIPIENT="age1abc")
     )
     assert mod._wo_configured(
-        FakeConfig(OFFSITE_WO_URL="https://x/y/", OFFSITE_WO_RECIPIENT="age1abc")
+        FakeConfig(
+            OFFSITE_WO_URL="https://x/y/", OFFSITE_WO_RECIPIENT="age1abc"
+        )
     )
 
 
@@ -403,8 +406,12 @@ def test_filestore_command_aborts_without_a_write_only_target(tmp_path):
 def _run_backup(tmp_path, monkeypatch, **settings):
     """Call `offsite backup` and report what it handed to the container."""
     calls = []
-    monkeypatch.setattr(mod, "_offsite_run_raw", lambda cfg, args, **kw: calls.append(args))
-    monkeypatch.setattr(mod, "_offsite_run", lambda cfg, args, **kw: calls.append(args))
+    monkeypatch.setattr(
+        mod, "_offsite_run_raw", lambda cfg, args, **kw: calls.append(args)
+    )
+    monkeypatch.setattr(
+        mod, "_offsite_run", lambda cfg, args, **kw: calls.append(args)
+    )
     cfg = FakeConfig(**settings)
     cfg._host_run_dir = tmp_path
     ctx = click.Context(mod.offsite_backup)
@@ -431,14 +438,24 @@ def test_backup_runs_the_filestore_when_the_database_is_on_pgbackrest(
     reported success while the write-only area stayed empty for days.
     """
     calls = _run_backup(
-        tmp_path, monkeypatch, run_pgbackrest="1", OFFSITE_WO_DB_RECIPIENT="", **WO
+        tmp_path,
+        monkeypatch,
+        run_pgbackrest="1",
+        OFFSITE_WO_DB_RECIPIENT="",
+        **WO,
     )
     assert calls == [["filestore"]]
 
 
-def test_backup_uses_one_run_when_both_streams_are_write_only(tmp_path, monkeypatch):
+def test_backup_uses_one_run_when_both_streams_are_write_only(
+    tmp_path, monkeypatch
+):
     calls = _run_backup(
-        tmp_path, monkeypatch, run_pgbackrest="0", OFFSITE_WO_DB_RECIPIENT="age1db", **WO
+        tmp_path,
+        monkeypatch,
+        run_pgbackrest="0",
+        OFFSITE_WO_DB_RECIPIENT="age1db",
+        **WO,
     )
     assert calls == [["backup"]]
 
@@ -450,7 +467,11 @@ def test_backup_refuses_to_save_only_the_filestore_and_drop_the_database(
     attachments alone would look like a backup and is not one."""
     with pytest.raises(SystemExit):
         _run_backup(
-            tmp_path, monkeypatch, run_pgbackrest="0", OFFSITE_WO_DB_RECIPIENT="", **WO
+            tmp_path,
+            monkeypatch,
+            run_pgbackrest="0",
+            OFFSITE_WO_DB_RECIPIENT="",
+            **WO,
         )
 
 
@@ -483,8 +504,12 @@ def _after_settings():
     import importlib.util
     from pathlib import Path as _P
 
-    path = _P(__file__).resolve().parents[4] / "offsite" / "__after_settings.py"
-    spec = importlib.util.spec_from_file_location("offsite_after_settings", path)
+    path = (
+        _P(__file__).resolve().parents[4] / "offsite" / "__after_settings.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "offsite_after_settings", path
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod.after_settings
@@ -526,3 +551,152 @@ def test_wal_cron_is_dropped_when_only_half_configured():
     }
     after_settings(settings, None)
     assert settings["CRONJOB_OFFSITE_WAL"] == ""
+
+
+# ---------------------------------------------------------------------------
+# missing offsite image
+# ---------------------------------------------------------------------------
+def _image_cfg(tmp_path, compose=None, **settings):
+    compose_file = tmp_path / "docker-compose.yml"
+    compose_file.write_text(
+        compose or "services:\n  offsite:\n    build:\n      context: /x\n"
+    )
+    cfg = FakeConfig(**settings)
+    cfg._host_run_dir = tmp_path
+    cfg.files = {"docker_compose": compose_file}
+    return cfg
+
+
+def _docker(monkeypatch, image_exists, daemon=True):
+    """Fake the docker cli; returns the list of images that were asked for."""
+    asked = []
+
+    def check_output(cmd, **kw):
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            asked.append(cmd[3])
+            if image_exists and daemon:
+                return b"[]"
+        elif cmd == ["docker", "version"] and daemon:
+            return b""
+        raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(subprocess, "check_output", check_output)
+    return asked
+
+
+def _no_container(monkeypatch):
+    """Record container starts instead of running them."""
+    started = []
+    monkeypatch.setattr(mod, "__get_cmd", lambda cfg, profile=None: ["dc"])
+    monkeypatch.setattr(subprocess, "check_call", started.append)
+    return started
+
+
+@pytest.mark.parametrize("runner", ["_offsite_run", "_offsite_run_raw"])
+def test_run_names_the_missing_image_and_starts_nothing(
+    tmp_path, monkeypatch, capsys, runner
+):
+    cfg = _image_cfg(tmp_path, run_offsite=True, OFFSITE_REPO="sftp:x")
+    asked = _docker(monkeypatch, image_exists=False)
+    started = _no_container(monkeypatch)
+
+    with pytest.raises(SystemExit):
+        getattr(mod, runner)(cfg, ["backup"])
+
+    out = capsys.readouterr()
+    assert "odoo build offsite" in out.out + out.err
+    assert asked[0] == "zodoo_unit_test-offsite"
+    assert started == []
+
+
+def test_run_starts_the_container_when_the_image_is_there(
+    tmp_path, monkeypatch
+):
+    cfg = _image_cfg(tmp_path)
+    _docker(monkeypatch, image_exists=True)
+    started = _no_container(monkeypatch)
+    mod._offsite_run_raw(cfg, ["filestore"])
+    assert started[0][-2:] == ["offsite", "filestore"]
+
+
+def test_missing_image_is_reported_before_the_database_dump(
+    tmp_path, monkeypatch
+):
+    cfg = _image_cfg(
+        tmp_path,
+        run_offsite=True,
+        run_pgbackrest="0",
+        OFFSITE_REPO="sftp:x",
+        OFFSITE_WO_URL="",
+        OFFSITE_WO_RECIPIENT="",
+        OFFSITE_WO_DB_RECIPIENT="",
+    )
+    _docker(monkeypatch, image_exists=False)
+    dumped = []
+    monkeypatch.setattr(mod, "_dump_db_for_offsite", dumped.append)
+    ctx = click.Context(mod.offsite_backup)
+    ctx.obj = cfg
+    with ctx, pytest.raises(SystemExit):
+        mod.offsite_backup.callback()
+    assert dumped == []
+
+
+def test_image_name_follows_the_compose_file(tmp_path):
+    cfg = _image_cfg(
+        tmp_path, "services:\n  offsite:\n    image: registry/off:1\n"
+    )
+    assert mod._offsite_image(cfg) == "registry/off:1"
+
+
+def test_unreachable_daemon_is_not_a_missing_image(tmp_path, monkeypatch):
+    _docker(monkeypatch, image_exists=False, daemon=False)
+    assert not mod._offsite_image_missing(_image_cfg(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "run_offsite,compose,image_exists,expected",
+    [
+        (True, None, False, True),
+        (True, None, True, False),
+        (False, None, False, False),
+        ("0", None, False, False),
+        (True, "services: {}\n", False, False),
+    ],
+)
+def test_image_is_only_built_when_enabled_and_missing(
+    tmp_path, monkeypatch, run_offsite, compose, image_exists, expected
+):
+    cfg = _image_cfg(tmp_path, compose, run_offsite=run_offsite)
+    _docker(monkeypatch, image_exists=image_exists)
+    assert mod.offsite_image_needs_build(cfg) is expected
+
+
+def test_update_builds_the_missing_image(tmp_path, monkeypatch):
+    from zodoo.cli import Commands
+
+    cfg = _image_cfg(tmp_path, run_offsite=True)
+    _docker(monkeypatch, image_exists=False)
+    built = []
+    monkeypatch.setattr(
+        Commands, "invoke", lambda ctx, cmd, **kw: built.append((cmd, kw))
+    )
+    with click.Context(click.Command("update")):
+        mod.build_missing_offsite_image(cfg)
+    assert built == [("build", {"machines": ["offsite"]})]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("no network"), SystemExit(1)])
+def test_failing_image_build_does_not_fail_the_update(
+    tmp_path, monkeypatch, capsys, error
+):
+    from zodoo.cli import Commands
+
+    def fail(*args, **kw):
+        raise error
+
+    cfg = _image_cfg(tmp_path, run_offsite=True)
+    _docker(monkeypatch, image_exists=False)
+    monkeypatch.setattr(Commands, "invoke", fail)
+    with click.Context(click.Command("update")):
+        mod.build_missing_offsite_image(cfg)
+    assert "NO offsite backup runs" in capsys.readouterr().err

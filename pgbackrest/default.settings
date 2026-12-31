@@ -256,6 +256,27 @@ PGBR_DIFF_CRON=0 2 * * 1-6
 # to be replayed - and that replay is single-threaded.
 PGBR_INCR_CRON=
 #
+# ------------------------------------------------------------------- timeline --
+#
+# Change statistics per archived WAL segment: which tables, how many rows
+# inserted/updated/deleted, which tables were created/dropped/truncated/altered.
+# Counts only - never row contents, never who. See `odoo pgbackrest timeline`.
+# Off by default; switched on where point-in-time recovery is booked. The
+# statistics start with the first segment archived after switching on, there
+# is no backward scan of the existing archive.
+PGBR_TIMELINE=0
+# How often to look for newly archived segments. The analysis only reads
+# (archive-get into a temp dir, pg_waldump, a catalog SELECT), so it adds no
+# WAL of its own and costs nothing when nothing was archived.
+PGBR_TIMELINE_CRON=*/5 * * * *
+# Upper bound of segments per run, so a long backlog (e.g. after a bulk import)
+# is worked off in slices instead of one long run.
+PGBR_TIMELINE_MAX_SEGMENTS=32
+# How long a return point stays a way back, in days. Right before a jump the
+# machine sets one; the timeline cron removes it once it is older (the WAL
+# behind it stays in the archive until the repository retention ends it).
+PGBR_TIMELINE_RETURN_POINT_DAYS=7
+#
 # ----------------------------------------------------------------- compression --
 #
 # zst is the best compromise (roughly a third of the raw size at low CPU cost).

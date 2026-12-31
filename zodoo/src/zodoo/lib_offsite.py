@@ -45,6 +45,99 @@ def _truthy(val):
     return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
+def _offsite_image(config):
+    """Name of the image that `docker compose run offsite` will use.
+
+    None if the generated compose file has no offsite service at all.
+    """
+    from .lib_control import load_compose
+    from .lib_zodoo_registry import _local_image_name
+
+    service = (load_compose(config).get("services") or {}).get("offsite")
+    if service is None:
+        return None
+    return service.get("image") or _local_image_name(config, "offsite")
+
+
+def _offsite_image_missing(config):
+    """True if the offsite service is there but its image is not.
+
+    A docker daemon that does not answer is not a missing image. That case
+    returns False, so that the following compose call reports the real error.
+    """
+    import subprocess
+
+    from .lib_base_image import image_exists_locally
+
+    image = _offsite_image(config)
+    if image is None or image_exists_locally(image):
+        return False
+    try:
+        subprocess.check_output(
+            ["docker", "version"], stderr=subprocess.DEVNULL
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return True
+
+
+def _ensure_offsite_image(config):
+    """Abort with an instruction if the offsite image does not exist.
+
+    Without this check `docker compose run` tries to build the image itself.
+    In the nightly job that happens inside the cronjobs container, where the
+    build cannot work, and the log then shows a build error instead of the
+    cause.
+    """
+    if _offsite_image_missing(config):
+        abort(
+            f"The offsite image {_offsite_image(config)} does not exist on "
+            "this machine. Until it does, nothing is backed up.\n"
+            "Build it on the host, as the user of this project:\n"
+            "  odoo build offsite"
+        )
+
+
+def offsite_image_needs_build(config):
+    """True if offsite backup is enabled and its image has to be built.
+
+    No container keeps the image in use between two runs, so a
+    `docker image prune -a` removes it. `odoo build` and `odoo update` use
+    this to bring it back before the next nightly run.
+    """
+    return _truthy(
+        getattr(config, "run_offsite", False)
+    ) and _offsite_image_missing(config)
+
+
+def build_missing_offsite_image(config):
+    """Build the offsite image after an update, if it is missing.
+
+    A failing build does not fail the update: the modules are updated at this
+    point. It is reported in red, and the next backup aborts with an
+    instruction (see _ensure_offsite_image).
+    """
+    from .cli import Commands
+
+    try:
+        if not offsite_image_needs_build(config):
+            return
+        click.secho(
+            "The offsite image is missing - building it now.", fg="yellow"
+        )
+        Commands.invoke(
+            click.get_current_context(), "build", machines=["offsite"]
+        )
+    except (Exception, SystemExit) as ex:
+        click.secho(
+            f"Could not build the offsite image: {ex}\n"
+            "Until it exists, NO offsite backup runs. Fix the cause and run "
+            "`odoo build offsite`.",
+            fg="red",
+            err=True,
+        )
+
+
 def _state_dir(config):
     """Writable host directory for the offsite container's own state.
 
@@ -95,6 +188,7 @@ def _offsite_run(config, args, env=None):
     import subprocess
 
     _ensure_offsite(config)
+    _ensure_offsite_image(config)
     # The write-only filestore ledger lives here. Created before compose runs:
     # a bind-mount source that does not exist is created by docker as
     # root-owned, and the container could then not write its ledger.
@@ -133,6 +227,7 @@ def _offsite_run_raw(config, args, env=None, name_suffix="offsite_run"):
     """
     import subprocess
 
+    _ensure_offsite_image(config)
     _state_dir(config)
     name = f"{config.project_name}_{name_suffix}"
     cmd = __get_cmd(config, profile="all") + [
@@ -234,8 +329,10 @@ def offsite_backup(config):
         # success. It is also our normal arrangement: the database goes to
         # pgBackRest, only the filestore goes offsite. Run the stream that is
         # configured instead of nothing.
-        if wo_files and not wo_db and not _truthy(
-            getattr(config, "run_pgbackrest", "0")
+        if (
+            wo_files
+            and not wo_db
+            and not _truthy(getattr(config, "run_pgbackrest", "0"))
         ):
             abort(
                 "Only the filestore has a write-only target, and the database "
@@ -263,6 +360,8 @@ def offsite_backup(config):
     if not _truthy(getattr(config, "run_pgbackrest", "0")) and not _truthy(
         getattr(config, "OFFSITE_INCLUDE_DUMPS", "0")
     ):
+        # Before the dump, which can take an hour on a large database.
+        _ensure_offsite_image(config)
         env["OFFSITE_DB_DUMP"] = _dump_db_for_offsite(config)
 
     _offsite_run(config, ["backup"], env=env)

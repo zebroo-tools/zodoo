@@ -136,6 +136,8 @@
         "addons_OCA/reporting-engine",
         "addons_OCA/server-auth",
         "addons_OCA/rma",
-        "addons_OCA/manufacture"
+        "addons_OCA/manufacture",
+        "addons_tools/anonymize",
+        "addons_tools/cleardb",
     ]
 }

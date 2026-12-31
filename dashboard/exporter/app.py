@@ -7,6 +7,13 @@ Exposes (on EXPORTER_PORT, default 9333):
         size of ODOO_DATA_DIR/filestore/<DBNAME>, refreshed in the background
   - odoo_mail_mail{state} / odoo_mail_messages{message_type}
         mail throughput (sent/outgoing/exception; email/comment/notification)
+  - odoo_mail_message_last_timestamp_seconds{message_type}
+        when the newest message of each type was stored; "email" is incoming
+        mail, so its age shows how long nothing has arrived
+  - odoo_fetchmail_enabled / odoo_fetchmail_last_run_timestamp_seconds /
+    odoo_fetchmail_error_timestamp_seconds {server_id,server_type}
+        state of the incoming mail servers Odoo polls itself. Labels carry the
+        record id only, never the mailbox name or the error text
   - odoo_queue_jobs{state} / odoo_ir_cron_active
         queue-job and cron health
   - odoo_db_up
@@ -99,6 +106,38 @@ def _table_exists(cur, name):
     return cur.fetchone()[0]
 
 
+def _column_exists(cur, table, column):
+    cur.execute(
+        "SELECT count(*) > 0 FROM information_schema.columns "
+        "WHERE table_schema = 'public' "
+        "AND table_name = %s AND column_name = %s",
+        (table, column),
+    )
+    return cur.fetchone()[0]
+
+
+def _fetchmail_rows(cur):
+    """Yield (id, type, enabled, last run, error since) per polled server.
+
+    Timestamps are Unix seconds. "last run" is 0 if the server never ran,
+    "error since" is 0 while the last run was fine and None if this Odoo
+    version does not record fetch errors (no error_date column).
+    Odoo stores UTC in "timestamp without time zone", which is what
+    EXTRACT(EPOCH) assumes for that type.
+    """
+    has_error = _column_exists(cur, "fetchmail_server", "error_date")
+    error = "COALESCE(EXTRACT(EPOCH FROM error_date), 0)"
+    cur.execute(
+        "SELECT id, server_type, "
+        "COALESCE(active, false) AND COALESCE(state, '') = 'done', "
+        "COALESCE(EXTRACT(EPOCH FROM date), 0), "
+        f"{error if has_error else 'NULL'} "
+        # "local" servers receive mail through a script, Odoo never polls them
+        "FROM fetchmail_server WHERE server_type != 'local' ORDER BY id"
+    )
+    return cur.fetchall()
+
+
 def _filestore_loop():
     path = (
         os.path.join(FILESTORE_ROOT, "filestore", DBNAME)
@@ -188,6 +227,27 @@ class OdooCollector:
             "mail.message rows by type",
             labels=["message_type"],
         )
+        mail_last = GaugeMetricFamily(
+            "odoo_mail_message_last_timestamp_seconds",
+            "Unix time the newest mail.message of this type was stored",
+            labels=["message_type"],
+        )
+        fetch_labels = ["server_id", "server_type"]
+        fetch_enabled = GaugeMetricFamily(
+            "odoo_fetchmail_enabled",
+            "1 if the incoming mail server is active and confirmed",
+            labels=fetch_labels,
+        )
+        fetch_last = GaugeMetricFamily(
+            "odoo_fetchmail_last_run_timestamp_seconds",
+            "Unix time of the last fetch attempt, 0 if there was none",
+            labels=fetch_labels,
+        )
+        fetch_error = GaugeMetricFamily(
+            "odoo_fetchmail_error_timestamp_seconds",
+            "Unix time since which fetching fails, 0 if the last run was fine",
+            labels=fetch_labels,
+        )
         qjob = GaugeMetricFamily(
             "odoo_queue_jobs", "queue.job rows by state", labels=["state"]
         )
@@ -213,11 +273,21 @@ class OdooCollector:
                     mail_mail.add_metric([str(state)], float(cnt))
             if _table_exists(cur, "mail_message"):
                 cur.execute(
-                    "SELECT COALESCE(message_type, 'unknown'), count(*) "
+                    "SELECT COALESCE(message_type, 'unknown'), count(*), "
+                    "EXTRACT(EPOCH FROM max(create_date)) "
                     "FROM mail_message GROUP BY 1"
                 )
-                for mtype, cnt in cur.fetchall():
+                for mtype, cnt, last in cur.fetchall():
                     mail_msg.add_metric([str(mtype)], float(cnt))
+                    if last is not None:
+                        mail_last.add_metric([str(mtype)], float(last))
+            if _table_exists(cur, "fetchmail_server"):
+                for sid, stype, enabled, last, error in _fetchmail_rows(cur):
+                    labels = [str(sid), str(stype)]
+                    fetch_enabled.add_metric(labels, float(enabled))
+                    fetch_last.add_metric(labels, float(last))
+                    if error is not None:
+                        fetch_error.add_metric(labels, float(error))
             if _table_exists(cur, "queue_job"):
                 cur.execute(
                     "SELECT COALESCE(state, 'unknown'), count(*) "
@@ -240,6 +310,10 @@ class OdooCollector:
         yield up
         yield mail_mail
         yield mail_msg
+        yield mail_last
+        yield fetch_enabled
+        yield fetch_last
+        yield fetch_error
         yield qjob
         yield cron_active
 

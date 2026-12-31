@@ -1,5 +1,111 @@
 # Changelog
 
+## 12.28.1
+
+- **Fix**: Fehlt das Image für die Offsite-Sicherung, brechen alle Befehle unter `odoo offsite` sofort ab und nennen die Abhilfe: `odoo build offsite` auf dem Host als Projektnutzer. Bisher erschien nachts nur ein Build-Fehler aus dem Cronjob-Container.
+
+  Bei `RUN_OFFSITE=1` bauen `odoo build <Maschine>` und `odoo update` das fehlende Image mit. Zum Testen das Image `<projekt>-offsite` löschen, `odoo offsite backup` aufrufen (Abbruch mit Meldung), danach `odoo update <modul>` (Image ist wieder da).
+
+
+## 12.28.0
+
+- **Feature**: Rootless Podman (experimentell): zodoo läuft mit der docker-CLI auch gegen einen rootless Podman-Dienst. Einrichtung und ungeprüfte Teile stehen in docs/070-settings-reference.md, Abschnitt „Rootless Podman“.
+
+  Das ist auch mit Docker neu, so lässt es sich prüfen:
+
+  - `DOCKER_BUILDKIT=0 odoo build` baut jetzt ohne BuildKit. Erwartet: Der Build läuft mit `docker compose build` durch. Bisher galt immer 1. Ohne die Variable bleibt es bei `docker buildx bake`.
+  - Eigene Werte für `DOCKER_SOCKET` und `DOCKER_DATA_ROOT` gelten auch in coding, console, cronjobshell, dashboard, robot und vscode. Nach `odoo reload` stehen sie bei diesen Diensten in der erzeugten docker-compose.yml, nach `odoo up -d` sind sie eingebunden.
+  - Unter rootless Docker oder Podman nach dem Update einmal `odoo reload` und `odoo up -d` ausführen. Die sechs Dienste sprechen dann mit dem Daemon des Benutzers. console startet dort mit `depends_on` statt `links`.
+  - zodoo erkennt jetzt auch Container mit `/run/.containerenv`, also Podman, Toolbox und Distrobox. Dort bricht `odoo reload` ab, wenn es eine außerhalb erzeugte docker-compose.yml mit Pfaden aus dem Container überschreiben würde. Bewusst übergehen: `ZODOO_ALLOW_CONTAINER_RECONFIG=1`.
+  - `odoo pgbackrest verify` läuft auch mit verschlüsseltem Repository durch. Bisher: Abbruch mit Fehler 37.
+
+
+## 12.27.2
+
+- **Fix**: pgbackrest repo-verify: Fehlt WAL genau am Wechsel auf eine neue Zeitlinie, vor deren erster Sicherung oder am Anfang ihrer ältesten Sicherung, zählt das wieder als Lücke. Ein lückenloser Seitenzweig löst weiterhin keinen Alarm aus. Fehlt in ihm WAL, zählt das als Lücke, weil er nach einer Wiederherstellung die aktive Zeitlinie sein kann
+
+
+## 12.27.1
+
+- **Fix**: pgbackrest repo-verify: WAL-Lücken werden je Zeitlinie gezählt. Ein Seitenzweig auf einer anderen Zeitlinie gilt nicht mehr als Lücke, sondern steht als wal_timeline_switches im Ergebnis und als HINWEIS in der Ausgabe
+- **Fix**: Vorgebaute Images: Der Workflow „Prebuild generic images“ baut pgbackrest und offsite auch auf Runnern mit DEVMODE=1. Bisher brach er mit „could not find any target matching 'pgbackrest'“ ab, sobald eines der beiden Images nicht in der Registry lag. odoo_metrics_exporter bekommt einen eigenen Inhalts-Tag und kann damit in die Registry. Ein volles Artefakt-Kontingent bei GitHub macht den Lauf nicht mehr rot. Schlägt der CVE-Scan selbst fehl, wird weiterhin nichts hochgeladen; Funde blockieren den Upload nicht. Prüfen: Unter Actions den Lauf „Prebuild generic images“ auf main öffnen, den der Merge auslöst. Er ist grün und lädt auch odoo_metrics_exporter hoch. Danach zieht „odoo build“ dieses Image, statt es selbst zu bauen.
+
+
+## 12.27.0
+
+- **Feature**: Monitoring: Der odoo_metrics_exporter meldet jetzt den Mailempfang: je Posteingangsserver, ob er aktiv ist, wann der letzte Abruf lief und seit wann er scheitert, dazu den Zeitpunkt der letzten eingegangenen Mail. Damit lässt sich ein Alarm auf ausbleibende Mails einrichten.
+
+
+## 12.26.1
+
+- **Fix**: A dead apt cache no longer breaks builds: apt in the build checks on every run whether APT_PROXY_IP answers and downloads directly otherwise. The apt and pypi cache containers now run with restart policy unless-stopped (existing ones are switched over on the next odoo build). Takes effect after odoo reload.
+- **Fix**: docker compose run/exec get BUILDX_BAKE_ENTITLEMENTS_FS=0 in their process env, so restore/neutralize no longer fails when compose builds a missing image through bake
+- **Fix**: A dead pypi cache no longer stalls builds for hours: when PIP_PROXY_IP does not answer during the build, pip installs from pypi.org only instead of retrying the cache 20 times per package. Takes effect after odoo reload.
+
+
+## 12.26.0
+
+- **Feature**: Neuer Befehl `odoo pgbackrest timeline`: Änderungsstatistik je WAL-Segment (Tabellen, Zeilen je Art) als Grundlage für die PITR-Zeitleiste; Cron per PGBR_TIMELINE=1. Dazu `timeline jump --target-time …` bzw. `--return-point …`: setzt vor dem Rücksprung automatisch einen Rückkehrpunkt und stellt dann per pgBackRest auf den gewählten Zeitpunkt wieder her.
+
+
+## 12.25.1
+
+- **Fix**: proxy: cronjobs/queuejobs/update roles no longer inherit the proxy_config labels of the odoo service - with DEVMODE=0 nginx failed with duplicate location "/"
+
+
+## 12.25.0
+
+- **Fix**: ci: inject only pytest-cov into the zodoo venv in the bake workflow - pipx 1.8 refuses a second pytest injection
+- **Fix**: ci: inject only pytest-cov into the zodoo venv in the release workflow - pipx 1.8 refuses a second pytest injection and the release stayed red
+- **Feature**: pgbackrest: set repo1-bundle on the machine that writes a backup (pushed repo host mode) - 453.725 objects became 582, the full took 124 s instead of 19 min
+
+
+## 12.24.1
+
+- **Fix**: pgbackrest repo-verify (incremental): ignore *.pgbackrest.tmp leftovers when building WAL ranges; they were reported as duplicate WAL segments
+
+
+## 12.24.0
+
+- **Feature**: Neue Befehle `odoo pgbackrest mark` und `marks`: aktuellen Stand (Restore-Point + Filestore-Marke) markieren und später mit `odoo -f pgbackrest restore --target-name <name>` dorthin zurückspringen
+- **Fix**: Monitoring-Stack (Dashboard) auf aktuelle Versionen gehoben: Grafana 13.3, Prometheus 3.16, Loki 3.7, Alloy 1.22, Exporter und cadvisor 0.61 (jetzt von ghcr.io); schließt die bekannten kritischen CVEs der alten Images.
+
+
+## 12.23.0
+
+- **Feature**: pgbackrest verify --bench-config: Rolle der Rückspielprobe (db_user) je Bereich einstellbar, Standard bleibt postgres
+
+
+## 12.22.0
+
+- **Feature**: pgbackrest repo-verify/verify --bench-config: process_max (parallele pgBackRest-Prozesse) global oder je Bereich einstellbar, Standard bleibt 4
+- **Feature**: odoo snapshot save legt auf ZFS den Stand ohne Postgres-Stopp an (CHECKPOINT, dann ein atomarer Snapshot von Datenbank und Filestore); --stop liefert das bisherige Verhalten. odoo snapshot restore springt per Sofort-Stopp, Clone und Start zurück, mit pgBackRest inklusive Timeline-Wechsel.
+- **Fix**: webssh_console-Image: GitPython von 3.1.17 auf >=3.2.1 angehoben (kritische CVEs, u. a. CVE-2022-24439), Ubuntu-Sicherheitsupdates werden beim Bau eingespielt. Prüfen: `odoo build webssh_console`, `odoo up -d`, Web-Konsole öffnen und per SSH in die Console wechseln; ein Trivy-Scan des Images zeigt bei GitPython keine Funde mehr.
+
+
+## 12.21.1
+
+- **Fix**: odoo init: Die Projektvorlagen tragen alle Ordner aus gimera.yml in addons_paths ein (z. B. addons_OCA/queue, addons_tools/anonymize, addons_tools/cleardb). Bisher fehlten sie oder standen mit falschem Pfad drin, sodass queue_job beim ersten Start nicht gefunden wurde. Prüfen: `odoo init` mit 19.0, im MANIFEST steht addons_OCA/queue unter addons_paths.
+- **Docs**: Update-Guard-Filestore-Marke (seit 12.21.0) genauer beschrieben: Voraussetzung `PGBR_GUARD_UPDATE=1`, erwartete Ausgaben (`Filestore mark set: …`, grün `Filestore rewound to …`, `Removed filestore mark …`) und die Fälle ohne Marke (Standard-Image, Symlink-Filestore, keine Hardlinks: gelbe Warnung beim Update, rot `FILESTORE NOT REWOUND` beim Rollback, nur die DB springt zurück). Doku zu `odoo filestore dedup` nennt, dass versteckte Verzeichnisse (die Marken) übersprungen werden. Intern: Suche nach der Marke an einer Stelle gebündelt, Tests weniger an Interna gekoppelt.
+- **Fix**: pgbackrest repo-verify/verify --bench-config: Ergebnisdatei je Bereich sofort nach dessen Ende schreiben statt nach dem letzten Bereich
+
+
+## 12.21.0
+
+- **Feature**: Update-Guard: Ein Rollback per `odoo pgbackrest restore --target-name <marker>` setzt jetzt auch den Filestore auf den Stand vor dem Update zurück (Hardlink-Marke).
+- **Fix**: SQL-Fehler bei abgerissener DB-Verbindung werden nicht mehr von „connection already closed“ verdeckt
+
+
+## 12.20.0
+
+- **Feature**: Neuer Befehl `odoo handover` (bzw. `odoo restart --zero-downtime`): Odoo-Webprozess ohne Ausfall tauschen. Ein zweiter Webprozess startet im Container auf eigenen Ports (+ODOO_HANDOVER_PORT_OFFSET), der Proxy schaltet um, sobald er antwortet, der alte Prozess beendet offene Requests und stoppt; Cron- und Queuejob-Worker starten danach neu. Einzelschritte: standby, scan-modules, switch, retire, abort, status. Mit `odoo handover -m` wird vor dem Umschalten die App-Liste aktualisiert, neue Module lassen sich dann direkt über Apps installieren.
+
+
+## 12.19.1
+
+- **Fix**: pgbackrest repo-verify: bei Ablauf von repo_verify_timeout wird der Prüfcontainer gestoppt (docker stop, notfalls docker kill) statt nur der docker-Client; Container laufen mit festem Namen, ein nicht stoppbarer Container steht als cleanup_error im Ergebnis
+
+
 ## 12.19.0
 
 - **Feature**: pgbackrest repo-verify: inkrementeller Modus (repo_verify_mode: incremental) prueft nur noch Sicherungen, die noch nie bestanden haben, und die WAL-Kette per Auflistung

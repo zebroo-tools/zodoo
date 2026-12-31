@@ -18,6 +18,7 @@ from .tools import print_prod_env
 from .tools import _shell_complete_machines
 from .tools import _shell_complete_services
 from .tools import __rmtree
+from .consts import HANDOVER_STEPS
 
 
 @cli.group(
@@ -457,14 +458,40 @@ def rebuild(ctx, config, machines):
     is_flag=True,
     help="Restart all containers including postgres, proxy etc.",
 )
+@click.option(
+    "-Z",
+    "--zero-downtime",
+    is_flag=True,
+    help="Restart only the Odoo processes, without downtime: start a second "
+    "web process, switch the proxy to it, stop the old one, restart cron and "
+    "queue job workers. Same as `odoo handover`.",
+)
 @pass_config
 @click.pass_context
 @logged_command("restart")
 def restart(
-    ctx, config, machines, profile, force_recreate, no_recreate, restart_all
+    ctx,
+    config,
+    machines,
+    profile,
+    force_recreate,
+    no_recreate,
+    restart_all,
+    zero_downtime,
 ):
     ensure_project_name(config)
     from .lib_control_with_docker import restart as lib_restart
+
+    if zero_downtime:
+        if machines or restart_all or force_recreate:
+            abort(
+                "--zero-downtime restarts the Odoo processes inside the "
+                "running container; it cannot be combined with machines, "
+                "--all or --force-recreate."
+            )
+        from .lib_control_with_docker import handover as lib_handover
+
+        sys.exit(lib_handover(config, "all"))
 
     brutal = config.devmode
     lib_restart(
@@ -477,6 +504,35 @@ def restart(
         no_recreate=no_recreate,
         restart_all=restart_all,
     )
+
+
+@docker.command(
+    help="Swap the Odoo web process without downtime. A second web process "
+    "starts next to the running one and reads the current code; the proxy "
+    "switches to it once it answers; the old one finishes its open requests "
+    "and stops. STEP runs a single part: standby, scan-modules, switch, "
+    "retire, abort, status. Default: all (standby, switch, retire)."
+)
+@click.argument(
+    "step",
+    required=False,
+    default="all",
+    type=click.Choice(HANDOVER_STEPS),
+)
+@click.option(
+    "-m",
+    "--scan-modules",
+    is_flag=True,
+    help="With step all: update the Apps list (update_list) before the "
+    "switch, so new modules can be installed in the web UI right after.",
+)
+@pass_config
+@logged_command("handover")
+def handover(config, step, scan_modules):
+    ensure_project_name(config)
+    from .lib_control_with_docker import handover as lib_handover
+
+    sys.exit(lib_handover(config, step, scan_modules=scan_modules))
 
 
 @docker.command(help="Remove stopped containers.")
@@ -505,14 +561,13 @@ def attach(ctx, config, machine):
 
 
 def _start_build_accelerators(config):
-    """Den apt- und den pypi-Zwischenspeicher hochfahren.
+    """Start the apt and the pypi cache.
 
-    Ein Fehlschlag darf den Build NICHT hier abbrechen - der Start eines
-    Zwischenspeichers ist nicht der Build. Er darf aber auch nicht stumm
-    bleiben, und die Warnung muss stimmen: der apt-Proxy steht schon in der
-    buildsettings.env (`odoo reload`), apt-get geht also weiter auf ihn und
-    scheitert, solange er nicht laeuft. Nur der pypi-Cache ist ein reiner
-    Beschleuniger (extra-index-url, pip nimmt dann den Hauptindex).
+    A failure must NOT abort the build here - starting a cache is not the
+    build. It must not stay silent either. Both caches only speed builds
+    up: apt in the build asks via common_snippets/apt_proxy on every run
+    whether the cache answers and goes direct otherwise; pip falls back to
+    the main index (extra-index-url).
     """
     from concurrent.futures import ThreadPoolExecutor
 
@@ -527,9 +582,10 @@ def _start_build_accelerators(config):
     apt_proxy = getattr(config, "APT_PROXY_IP", None)
     folgen = {
         "apt cache": (
-            f"apt-get in the build still goes through APT_PROXY_IP="
-            f"{apt_proxy} and fails while the cache is down.\n"
-            "Repair the cache, or build without it: "
+            f"apt-get in the build skips APT_PROXY_IP={apt_proxy} while "
+            "it does not answer and downloads directly - the build only "
+            "gets slower.\n"
+            "Turn the cache off for good: "
             "odoo setting -s APT_PROXY_IP=ignore && odoo reload"
         ),
         "pypi cache": "Continuing without it - pip only gets slower.",
@@ -648,6 +704,17 @@ def build(
         for service in compose["services"]:
             if compose["services"][service].get("build"):
                 machines.append(service)
+    elif "offsite" not in machines:
+        from .lib_offsite import offsite_image_needs_build
+
+        # `odoo build odoo` is the usual call after an upgrade and would leave
+        # the nightly backup without its image.
+        if offsite_image_needs_build(config):
+            click.secho(
+                "The offsite image is missing - building it as well.",
+                fg="yellow",
+            )
+            machines = list(machines) + ["offsite"]
 
     # --repair-zodoo-registry is the friendly entry point: ignore the
     # (possibly corrupt) registry copy, rebuild locally, and overwrite it.

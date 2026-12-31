@@ -480,8 +480,11 @@ odoo pgbackrest check                 # does the whole archiving path work?
 odoo pgbackrest restore               # interactive target picker
 odoo pgbackrest restore --target-time "2026-05-31 14:25:00"
 odoo pgbackrest restore --target-name pre_update_20260531120000
+odoo pgbackrest mark [NAME]           # mark the current state to jump back to
+odoo pgbackrest marks [--json]        # list those marks
 odoo pgbackrest expire                # normally unnecessary
 odoo pgbackrest switch-wal            # force a segment, e.g. to test archiving
+odoo pgbackrest timeline show         # what changed per WAL segment (see Change timeline)
 
 odoo pgbackrest verify                # restore drill: bring a backup up and read it
 odoo pgbackrest repo-verify           # check the stored BYTES, without restoring
@@ -513,6 +516,10 @@ check happens before the restore, so a stale backup costs no restore time. On
 the verify bench the limit can be set per area with `max_backup_age` (seconds)
 in `stanzas`, e.g. for an area that only backs up weekly. The proof file
 carries `backup_stop` and `backup_age`.
+
+With an encrypted repository, `verify` hands the passphrase to its throwaway
+containers as an environment variable. It is not part of the docker command
+line, so it does not show up in the process list.
 
 The restore itself may take one hour by default. A large area needs longer;
 on the bench set `restore_timeout` (seconds) for it in `stanzas`. When the
@@ -549,6 +556,27 @@ can differ between the primary and the secondary store. Keep it above
 whole seconds greater than zero, like `restore_timeout`; anything else fails
 the area with "repo_verify_timeout … ungueltig" before anything is read.
 
+The bench runs pgBackRest with 4 parallel processes (`process-max=4`), for
+`repo-verify` as well as for the restore probe. Behind a link with high latency
+(a NAS behind a VPN, for example) that number, not the bandwidth, decides how
+long a run takes: every file is a request, and only 4 are in flight. On such a
+store one backup set took 499 s with 4 processes and 164 s with 16, reading the
+same 440 MB. Set `process_max` globally in the bench config or per area in
+`stanzas`. It must be a whole number from 1 to 999; anything else fails the area
+with "process_max … ungueltig" before pgBackRest starts. More processes mean
+more connections and more memory on the bench, so raise it only for stores
+where the latency is the limit.
+
+The restore probe reads from the restored cluster with `psql -U postgres`. A
+cluster that was created with `POSTGRES_USER=<name>` (official postgres image)
+has only that role and no `postgres`; the restore then works, but the probe
+fails with `role "postgres" does not exist` and "antwortet nach 300s nicht".
+For such an area set `db_user` in `stanzas`, e.g.
+`"stanzas": {"git": {"db_user": "gitea"}}`. Without it the probe stays with
+`postgres`. The value must be a non-empty role name without whitespace and not
+starting with `-`; anything else fails the area with "db_user … ungueltig"
+before anything is restored.
+
 When the limit runs out, the pgBackRest container is stopped, not only the
 `docker` client that started it. Every container of a `repo-verify` run has a
 fixed name, `repo-verify-<area>-<run id>-<n>`; on a timeout (or Ctrl-C) it gets
@@ -559,10 +587,12 @@ proof file carries `cleanup_error` with docker's reason, which the backup
 metrics alarm on. Before this, a timed-out container kept reading — and kept
 its memory — for more than an hour after the area had been given up.
 
-Without `--stanza`, `repo-verify` checks the areas one after the other and
-writes the proof files only after the **last** area. A proof file therefore
-can appear long after its area ended; `checked_at` and `seconds` in the file
-tell when the area itself ran.
+Without `--stanza`, `repo-verify` checks the areas one after the other. The
+proof file and the console line of each area are written as soon as that area
+ends, before the next area starts — the same applies to `verify
+--bench-config`. A failed or timed-out area therefore reaches the monitoring
+right away, not only when all areas behind it have finished. `checked_at` and
+`seconds` in the file tell when the area itself ran.
 
 #### Incremental `repo-verify` for stores that only grow
 
@@ -588,8 +618,11 @@ Then each run:
    with the open sets listed, and the next run continues where it stopped,
 4. lists the WAL archive (`pgbackrest repo-ls`) and builds the WAL ranges from
    the file names, by the same rules as `verify` (a new timeline starts a new
-   range, a segment stored twice is a defect and counts as missing). So
-   `wal_gaps` and `wal_gaps_after_backup` keep their meaning.
+   range, a segment stored twice is a defect and counts as missing). Only
+   finished WAL files count: a `*.pgbackrest.tmp` left behind by an
+   interrupted upload is ignored, as `verify` does. So `wal_gaps`,
+   `wal_gaps_after_backup` and `wal_timeline_switches` mean the same as in the
+   full mode (see below).
 
 The result carries `mode`, `sets_verified`, `sets_failed`, `sets_open` and
 `sets_total` in addition. One state file can hold all areas and stores; sets
@@ -627,9 +660,49 @@ Two traps in `repo-verify`, both learned the hard way:
   `status: ok` declares every healthy repository broken. Read for _problems_.
 
 With `--log-level-console=detail` the WAL ranges appear in the log, and that is
-the real prize: **more than one range per `archiveId` means WAL is missing in
-between** — the only way to see a queue that was silently discarded (see _The
-one setting that can silently lose WAL_).
+the real prize: **more than one range per `archiveId` and timeline means WAL is
+missing in between** — the only way to see a queue that was silently discarded
+(see _The one setting that can silently lose WAL_). The timeline is the first
+eight hex digits of the segment name. The proof file carries:
+
+| Field                   | Meaning                                                                                                                                                         |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wal_gaps`              | all gaps: holes within a timeline, a hole at the switch to a newer timeline, and WAL missing at the start of a timeline's oldest backup                         |
+| `wal_gaps_after_backup` | the gaps a restore would hit: behind the oldest backup that leads there, on the same timeline or on an older one. This is the number to alarm on                |
+| `wal_timeline_switches` | timelines that hold WAL but no backup, and are newer than the oldest timeline with one (`archive`, `timeline`, `von`, `bis`). Not a gap, and not counted as one |
+| `wal_gaps_note`         | only when the backups could not be read: then every gap counts and every further timeline is reported                                                           |
+
+A new timeline continues the older one when it begins in the segment where the
+older one ends, or in the next. If it begins later, the WAL in between is
+missing and counts as a gap. A timeline that begins earlier runs parallel to
+the older one; its start is no gap.
+
+The segment names do not tell whether a parallel timeline without a backup of
+its own is a promoted test copy or the instance itself after a point-in-time
+restore. In doubt the check reports a gap:
+
+- A hole inside such a timeline counts in `wal_gaps_after_backup`, if a backup
+  from before its start exists. For a test copy that alarm is harmless.
+- The end of such a timeline does not hide missing WAL at a later switch. A
+  timeline that begins exactly at its end continues it. One that begins
+  elsewhere behind the main line counts as a gap, even if it branched off
+  from the parallel timeline.
+
+Take a full backup on the timeline in use, so that the next switch is compared
+with it. A gap already reported stays until the backups before it have expired.
+If the main line and a parallel timeline both have backups, a new timeline is
+compared with the one that reaches further.
+
+An archive with a single unbroken range is not compared with the backups. That
+the range also covers the oldest backup is left to `pgbackrest verify`.
+
+A timeline switch has two common reasons. Either a copy of the cluster was
+promoted and archived into the same repository; that side branch does no harm
+to the backups, but find out who wrote it. Or the instance itself was promoted
+(a restore, a `timeline jump`) and has no backup on the new timeline yet: then
+take a full backup. A gap between the last backup on the old timeline and that
+one counts in `wal_gaps_after_backup`, because a restore from the older backup
+runs through it.
 
 ### Restoring
 
@@ -648,6 +721,110 @@ Two differences from the old barman path worth knowing before the first time:
   cost of a second full copy of the database on disk.
 
 After a restore the timeline changes, so take a fresh full backup.
+
+## Change timeline
+
+Point-in-time recovery needs a point in time, and "somewhere before somebody
+deleted the 25 partners" is not one. `odoo pgbackrest timeline` reads the
+archived WAL and records, per segment and per transaction, **which tables
+changed and how many rows** - so a target time can be picked from what
+actually happened.
+
+```bash
+odoo setting PGBR_TIMELINE=1 && odoo reload && odoo up -d   # enable the cron
+odoo pgbackrest timeline update      # what the cron runs (default every 5 min)
+odoo pgbackrest timeline show        # one line per segment
+odoo pgbackrest timeline show --since "2026-11-30 08:00" --until "2026-11-30 12:00"
+odoo pgbackrest timeline show --segment 000000010000000000000042   # per transaction
+odoo pgbackrest timeline show --system   # include pure cron/bus transactions
+odoo pgbackrest timeline show --json     # what the zCloud portal reads
+```
+
+| Setting                           | Default       | Meaning                                                 |
+| --------------------------------- | ------------- | ------------------------------------------------------- |
+| `PGBR_TIMELINE`                   | `0`           | turns the cron job on                                   |
+| `PGBR_TIMELINE_CRON`              | `*/5 * * * *` | schedule of `timeline update`; empty = no cron          |
+| `PGBR_TIMELINE_MAX_SEGMENTS`      | `32`          | segments read per run, so a backlog catches up in steps |
+| `PGBR_TIMELINE_RETURN_POINT_DAYS` | `7`           | how long a return point stays a way back (see below)    |
+
+How it works: `update` asks postgres for the last archived segment, fetches
+the new segments with `archive-get` into a temporary directory of the postgres
+container and runs `pg_waldump` over them. Only the record headers are
+evaluated - relation, operation, commit time. Table names come from a catalog
+export (`pg_class`), model names from `ir_model`, so `res_partner` shows as
+`Kontakt (res.partner)`; a table without a model shows its raw name. The
+result lies under `~/.odoo/run/<project>/pgbackrest-timeline/` (`state.json`,
+`models.json`, one JSON file per segment).
+
+Know the limits before you promise anything to a customer:
+
+- **Counts only.** No row contents, no field values, no "who". The WAL of
+  `wal_level=replica` does not say which Odoo user did something, and the
+  timeline does not try to guess.
+- **It starts when it is switched on.** The first run takes the next segment
+  after the last archived one; older WAL in the archive is not scanned
+  backwards. `state.json` carries `started_at` and `first_segment`.
+- **No extra WAL.** The timeline only reads. It needs no `archive_timeout`,
+  which means a quiet instance fills a 16 MB segment slowly - a segment can
+  span hours or days, and it appears in the timeline only once it is
+  archived. Inside a segment the transactions keep their own commit time,
+  so the zoom goes down to the single transaction anyway.
+- **TRUNCATE has no row count.** WAL records a new file, not the rows that
+  were in the old one. `VACUUM FULL`, `CLUSTER` and a rewriting `ALTER TABLE`
+  look the same and are reported as `TRUNCATE`.
+- **System activity is marked, not hidden.** Transactions that only touch
+  `ir_cron*`, `bus_bus`, `pg_*` or `orm_signaling_*` count as system
+  activity. `show` leaves them out unless `--system` is given; every changed
+  table is still in the segment file.
+- **A restore starts a new timeline.** The next run notes a gap
+  (`reason: new timeline`) and continues on the new timeline.
+
+On a measured Odoo 19 with demo data and crons but no users, three hours
+produced 1.4 MB of WAL and 245 transactions; 235 of them were cron
+bookkeeping only.
+
+### Jumping to a point, and back
+
+`timeline jump` is a point-in-time restore with a way back. It sets a return
+point first, then restores the database to the target:
+
+```bash
+odoo pgbackrest timeline jump --target-time "2026-11-30 14:25:00+00"
+odoo pgbackrest timeline jump --target-time "2026-11-30 14:25:00+00" --target-timeline 2
+odoo pgbackrest timeline jump --return-point pre_jump_20261130143000   # undo the jump
+```
+
+1. `pg_create_restore_point('pre_jump_<UTC stamp>')` marks the current
+   state, `pg_switch_wal()` closes its segment, and `pgbackrest check` waits
+   until that segment is in the repository. The point, its timeline and the
+   jump target go into `return_points.json`. If any of this fails, nothing is
+   restored.
+2. The restore runs as `odoo pgbackrest restore --target-time` does
+   (the database is replaced; the filestore is not touched).
+
+Know this before you use it:
+
+- **Every change after the target leaves the database.** The return point
+  keeps them reachable, as long as the WAL is within the retention.
+- **A return point is a way back for seven days.** Every point carries its
+  expiry (`PGBR_TIMELINE_RETURN_POINT_DAYS`); the timeline cron removes it
+  once it is past. Gone means gone as a way back: it is listed no more and
+  `--return-point` refuses it. The WAL behind it stays in the archive until
+  the repository retention ends - pgBackRest expires whole backups, never a
+  single point.
+- **The target is inclusive.** pgBackRest restores up to and including the
+  transactions committed at the target time, so the commit time of a
+  transaction from `show --segment` means "the state right after it".
+- **Give the zone.** The statistics are UTC; `+00` makes the target UTC
+  too. Without a zone the target is read in the container's time zone.
+- **After an earlier jump, name the timeline.** Postgres then writes on a new
+  timeline, and a point from before the jump is only reachable with
+  `--target-timeline` - the first eight hex digits of the segment name it was
+  picked in. A return point carries its timeline, so `--return-point` needs
+  no `--target-timeline`. Only return points this machine wrote are
+  accepted.
+- **The filestore stays as it is.** Attachments created after the target
+  remain as files without a database record.
 
 ## Encryption
 
@@ -825,6 +1002,87 @@ entries do not collide and keep their names.
 first, and offers to rewind to it if the update fails. The marker's WAL segment
 is switched and verified as archived before the update starts — an unarchived
 marker cannot be recovered to.
+
+```text
+pgBackRest update safepoint set: pre_update_20261130120000
+Filestore mark set: <ODOO_FILES>/filestore/.<db>.mark-pre_update_20261130120000
+```
+
+### The filestore goes back too
+
+Attachments live outside the database. Rewinding only the database would leave
+the filestore on the post-update state: files the update removed are missing,
+files it added are orphaned. So right after the restore point the guard takes a
+**filestore mark** — a hardlink copy of `filestore/<db>` next to it. Attachment
+files are named after their content and never changed in place, so the mark
+costs directory entries only, no data, and is done in about a second even for
+large filestores.
+
+`odoo pgbackrest restore --target-name <marker>` — interactive after a failed
+update, or non-interactive as `odoo -f pgbackrest restore --target-name
+<marker>` — swaps the mark back in once the database restore has succeeded and
+before Odoo starts again. Restores by `--target-time` or to a backup leave the
+filestore alone.
+
+| Directory (in `<ODOO_FILES>/filestore/`) | What it is                                    | Removed                                                                 |
+| ---------------------------------------- | --------------------------------------------- | ----------------------------------------------------------------------- |
+| `.<db>.mark-<marker>`                    | the filestore at the restore point            | after the next successful update (update guard markers only, see below) |
+| `.<db>.failed-<marker>`                  | the filestore a rollback replaced, to inspect | after the next successful update                                        |
+
+If the mark cannot be taken (no host-side filestore, a legacy `<db> ->
+_common` symlink — run `odoo filestore unshare` —, a filesystem without
+hardlinks), the update still runs and says so; a later rollback then rewinds
+the database only and prints `FILESTORE NOT REWOUND` in red.
+
+This includes projects on the standard image (`ODOO_STANDARD_IMAGE=1`): their
+filestore lives in the named volume `odoo-standard-data`, which the host CLI
+cannot reach, so there the guard protects the database only.
+
+## Marks set by hand
+
+The same safety net on demand, for instance before a data import or a
+configuration change on a stage or production instance:
+
+```bash
+odoo pgbackrest mark before_import    # name optional, default mark_<timestamp>
+odoo pgbackrest marks                 # oldest first; --json for scripts
+odoo -f pgbackrest restore --target-name before_import
+```
+
+`mark` stops web, cron and queue workers for a few seconds, sets a named
+restore point (switched and checked as archived, like the update guard), takes
+a filestore mark and starts the workers again. It prints
+
+```text
+pgBackRest mark set: before_import
+```
+
+and, if the filestore could not be marked, a red `DATABASE ONLY` line — the
+same cases as above, including every project on the standard image.
+
+Names are 1–63 characters of letters, digits, `_` and `-`. The prefix
+`pre_update_` belongs to the update guard and is refused. A mark needs at
+least one backup in the repository; without one there is nothing to recover
+from.
+
+The marks are recorded in `<HOST_RUN_DIR>/pgbackrest/marks.json`, together
+with the label of the newest backup at that moment. A restore to a mark starts
+from that backup — pgbackrest would otherwise pick the newest one, which for
+an older mark lies after the restore point.
+
+What to know before jumping back:
+
+- **Everything after the mark is gone**, in the database and in the filestore.
+  The replaced filestore stays as `.<db>.failed-<name>` until the next
+  successful update.
+- **Later marks are dropped.** After the restore postgres runs on a new
+  timeline; restore points set later on the old one cannot be reached any
+  more. zodoo removes them from the list and says so in yellow.
+- **The mark itself stays.** Its filestore mark is taken again after the swap,
+  so the same mark can be jumped back to a second time.
+- Marks set by hand are **not** removed by a successful update. They cost
+  directory entries only, but they keep files alive that the instance has
+  deleted since.
 
 ## Migrating from barman
 

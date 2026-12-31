@@ -558,11 +558,27 @@ def _execute_sql(
             else:
                 return res
         except Exception:
-            conn.rollback()
+            # If the server dropped the connection during the statement,
+            # rollback() raises "connection already closed" and that error
+            # would replace the one that explains what went wrong.
+            if not conn.closed:
+                try:
+                    conn.rollback()
+                except Exception as rollback_ex:
+                    click.secho(
+                        f"Rollback failed after SQL error: {rollback_ex}",
+                        fg="yellow",
+                    )
             raise
         finally:
-            cr.close()
-            conn.close()
+            for cleanup in (cr.close, conn.close):
+                try:
+                    cleanup()
+                except Exception as cleanup_ex:
+                    click.secho(
+                        f"Closing the db connection failed: {cleanup_ex}",
+                        fg="yellow",
+                    )
     else:
         return _call_cr(connection)
 
@@ -840,14 +856,17 @@ def _merge_env_dict(env):
     return res
 
 
+# BuildKit is on unless the user switched it off, e.g. for podman.
+DOCKER_BUILDKIT_DEFAULT = "1"
+
+
 def _set_default_envs(env):
     env = env or {}
-    env.update(
-        {
-            "DOCKER_BUILDKIT": "1",
-            "COMPOSE_DOCKER_CLI_BUILD": "1",
-        }
+    env.setdefault(
+        "DOCKER_BUILDKIT",
+        os.getenv("DOCKER_BUILDKIT", DOCKER_BUILDKIT_DEFAULT),
     )
+    env["COMPOSE_DOCKER_CLI_BUILD"] = "1"
     # docker compose >= 5 builds missing images through `buildx bake`, also
     # implicitly from `run`/`up` (e.g. cronjobshell during `restore`). Bake
     # then fails with "additional privileges requested: pass
@@ -856,6 +875,18 @@ def _set_default_envs(env):
     # every compose call so implicit builds do not break.
     env.setdefault("BUILDX_BAKE_ENTITLEMENTS_FS", "0")
     return env
+
+
+def _compose_process_env():
+    """Environment for the `docker compose` process itself.
+
+    The env given to `__dcrun`/`__dcexec` is meant for the container and goes
+    in as `-e` flags. Compose also reads variables from its own environment,
+    most of all BUILDX_BAKE_ENTITLEMENTS_FS: when `run`/`exec` builds a missing
+    image through bake, only the process env decides whether bake fails with
+    "additional privileges requested". So pass the defaults here too.
+    """
+    return _merge_env_dict(_set_default_envs({}))
 
 
 def __dc(config, cmd, env={}, profile="auto"):
@@ -901,9 +932,9 @@ def __dcexec(config, cmd, interactive=True, env=None, user=None):
             c += ["-e", f"{k}={v}"]
     c += cmd
     if interactive:
-        subprocess.call(c)
+        subprocess.call(c, env=_compose_process_env())
     else:
-        return subprocess.run(c, check=True)
+        return subprocess.run(c, check=True, env=_compose_process_env())
 
 
 def __dcrun(
@@ -942,7 +973,9 @@ def __dcrun(
             cmd.insert(len(cmd) - 2, "-T")
         else:
             optional_params["stdin"] = sys.stdin
-        return subprocess.run(cmd, check=True, **optional_params)
+        return subprocess.run(
+            cmd, check=True, env=_compose_process_env(), **optional_params
+        )
     else:
         if returncode or returnproc:
             process = subprocess.Popen(
@@ -950,6 +983,7 @@ def __dcrun(
                 stdout=PIPE,
                 stderr=STDOUT,
                 close_fds=True,
+                env=_compose_process_env(),
             )
             output = ""
             for line in iter(process.stdout.readline, b""):
@@ -970,7 +1004,9 @@ def __dcrun(
             if pass_stdin:
                 optional_params["input"] = pass_stdin
                 optional_params["universal_newlines"] = True
-            return subprocess.check_output(cmd, **optional_params)
+            return subprocess.check_output(
+                cmd, env=_compose_process_env(), **optional_params
+            )
 
 
 def _askcontinue(config, msg=None):
@@ -2977,8 +3013,16 @@ def fast_file_hash(
     return h.hexdigest()
 
 
+def _has_container_marker():
+    """True when docker or podman left its marker file.
+
+    podman creates /run/.containerenv instead of /.dockerenv.
+    """
+    return any(Path(x).exists() for x in ("/.dockerenv", "/run/.containerenv"))
+
+
 def _is_in_container():
-    if Path("/.dockerenv").exists():
+    if _has_container_marker():
         return True
     # Kubernetes (e.g. EKS with containerd and cgroup v2) creates no
     # /.dockerenv and /proc/1/cgroup only shows "0::/", so neither check

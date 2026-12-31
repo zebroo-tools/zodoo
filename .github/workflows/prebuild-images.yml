@@ -288,26 +288,31 @@ jobs:
             odoo setting "ZODOO_REGISTRY_USERNAME=$REGISTRY_USERNAME"
             odoo setting "ZODOO_REGISTRY_PASSWORD=$REGISTRY_PASSWORD"
             odoo setting "ZODOO_REGISTRY_SUGGESTED=1"
-            # Die Dienste muessen EINGESCHALTET sein, sonst schreibt "odoo
-            # reload" sie gar nicht erst in die Compose-Datei -- und dann
-            # bricht der Bau mit "could not find any target matching
-            # 'pgbackrest'" ab. Genau daran ist dieser Ablauf seit dem
-            # 24.08.2026 jedes Mal gescheitert, und weil er die Images
-            # deshalb nie hochgeladen hat, musste sie jede Kundenmaschine
-            # selbst bauen: rund neun Minuten pro Bestellung statt anderthalb.
+            # The services must be switched ON, otherwise "odoo reload" leaves
+            # them out of the compose file and the build stops with "could not
+            # find any target matching 'pgbackrest'". Then nothing is uploaded
+            # and every customer machine builds the images itself: about nine
+            # minutes per order instead of one and a half.
             #
-            # Hier eingeschaltet zu sein hat keine Nebenwirkung: das Projekt
-            # ist ein Wegwerf-Kontext, gestartet wird nichts, gebraucht wird
-            # nur die richtige Berechnung der Tags.
-            # Ausdruecklich, nicht der Voreinstellung ueberlassen: die haengt an
-          # ~/.odoo/settings der jeweiligen Maschine. Am 31.08.2026 baute
-          # dieselbe Anweisung auf einem anderen Rechner Postgres 14 --
-          # die Images landeten in der Registry und passten zu keiner
-          # einzigen Kundenmaschine, weil die 17 fahren. Aufgefallen waere
-          # es nur daran, dass niemand sie je zieht.
-          odoo setting "POSTGRES_VERSION=$POSTGRES_VERSION"
-          odoo setting "RUN_PGBACKREST=1"
+            # RUN_*=1 alone is not enough: the runners work with DEVMODE=1
+            # (machine setting), and there the __after_settings.py hooks
+            # of pgbackrest and offsite reset RUN_* to 0. The *_FORCE_IN_DEVMODE
+            # switches keep them on. This stays unnoticed as long as both
+            # images are already in the registry and only shows up when one
+            # has to be built.
+            #
+            # No side effects: the project is a throwaway context, nothing is
+            # started, only the tags have to be computed correctly.
+            #
+            # POSTGRES_VERSION is set explicitly because its default depends on
+            # ~/.odoo/settings of the machine. On 2026-08-31 the same
+            # instruction built Postgres 14 elsewhere: the images reached the
+            # registry but matched no customer machine, they all run 17.
+            odoo setting "POSTGRES_VERSION=$POSTGRES_VERSION"
+            odoo setting "RUN_PGBACKREST=1"
+            odoo setting "PGBR_FORCE_IN_DEVMODE=1"
             odoo setting "RUN_OFFSITE=1"
+            odoo setting "OFFSITE_FORCE_IN_DEVMODE=1"
             odoo setting "RUN_DASHBOARD=1"
             odoo reload
             # --no-zodoo-push: without it "odoo build" already queues the
@@ -400,7 +405,11 @@ jobs:
         # from the JSON reports. The CVE list itself is not secret: the
         # images are anonymously pullable, anyone can scan them. 14 days
         # cover the weekly run plus one spare week.
+        # The report is a by-product: a full artifact quota must not turn a run
+        # red whose images are built, scanned and uploaded. The scan itself
+        # stays fail-closed, it runs before zodoo-push in the step above.
         if: always() && env.TRIVY_REPORT_DIR != ''
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: trivy-reports

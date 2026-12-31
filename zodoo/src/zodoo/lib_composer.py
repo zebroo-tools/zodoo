@@ -43,6 +43,8 @@ from .cli import cli, pass_config, Commands
 from .lib_clickhelpers import AliasedGroup
 from .odoo_config import MANIFEST
 from .tools import execute_script
+from .tools import DOCKER_BUILDKIT_DEFAULT
+from .tools import _has_container_marker
 from .tools import ensure_project_name
 from .tools import update_docker_service
 from .tools import autocleanpaper
@@ -533,8 +535,9 @@ def _tweak_config(ODOO_VERSION, config):
     # Use the local pip proxy as an `--extra-index-url` rather than the
     # primary `--index-url`: pip still queries it (so cached packages
     # come straight from the proxy when available) but pypi.org remains
-    # the default index. Builds keep working when the proxy is
-    # unreachable instead of stalling on 20-retry-by-120s timeouts.
+    # the default index. pip alone would still retry a dead extra index
+    # 20 times per package; common_snippets/apt_proxy drops it from
+    # /etc/pip_options when the cache does not answer during the build.
     # NOTE: with --extra-index-url pip picks the highest version across BOTH
     # indexes. This is only safe when the proxy is a pull-through pypi cache
     # (identical versions). If it ever hosts private packages with higher
@@ -697,11 +700,6 @@ def _do_compose(
     )
 
 
-def _running_in_container():
-    """True when this process runs inside a docker container."""
-    return Path("/.dockerenv").exists()
-
-
 def _abort_if_rewriting_from_foreign_container(config, yamlcompose):
     """Refuse to rewrite docker-compose.yml with container-internal paths.
 
@@ -718,7 +716,9 @@ def _abort_if_rewriting_from_foreign_container(config, yamlcompose):
     that is what makes a mismatch provable instead of guessed. Nothing to
     compare (no file yet) means nothing to protect against.
     """
-    if not _running_in_container():
+    # Only docker and podman containers: a Kubernetes pod or a plain cgroup hit
+    # does not talk to a docker daemon whose bind mounts could break.
+    if not _has_container_marker():
         return
     if os.getenv("ZODOO_ALLOW_CONTAINER_RECONFIG") == "1":
         return
@@ -1496,7 +1496,7 @@ def __run_docker_compose_config(config, contents, env):
             d["DOCKER_GROUP_ID"] = str(grp.getgrnam("docker").gr_gid)
         except KeyError:
             d["DOCKER_GROUP_ID"] = "0"
-        d["DOCKER_BUILDKIT"] = "1"
+        d.setdefault("DOCKER_BUILDKIT", DOCKER_BUILDKIT_DEFAULT)
 
         content = []
         for k, v in d.items():

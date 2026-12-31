@@ -1,0 +1,10 @@
+step	xid	table	expect
+S1	745	public.partner	insert=50
+S2	746	public.sale_order	insert=200
+S3	747	public.sale_order	update=30
+S4	748	public.partner	delete=25
+S5	749	public.product	update=100
+S6	750	public.sale_order	ddl=TRUNCATE
+S7	751	public.partner	ddl=ALTER TABLE
+S8	752	public.memo	ddl=CREATE TABLE,insert=10
+S9	753	public.product	ddl=DROP TABLE

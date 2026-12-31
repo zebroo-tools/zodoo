@@ -9,6 +9,8 @@ import tempfile
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import arrow
 import inquirer
@@ -572,6 +574,14 @@ def pgbackrest_restore(
     if target_time:
         target_time = _parse_target_time(target_time)
 
+    if target_name and not backup_label:
+        mark = _find_mark(config, target_name)
+        if mark and mark.get("backup_label"):
+            # Without it pgbackrest starts from the newest backup, which for
+            # an older mark lies after the restore point - recovery would
+            # then never reach it.
+            backup_label = mark["backup_label"]
+
     _perform_restore(
         ctx,
         config,
@@ -591,6 +601,7 @@ def _perform_restore(
     target_name,
     keep_previous=False,
     no_delta=False,
+    target_timeline=None,
 ):
     target = target_time or target_name
     what = f"backup '{backup_label}'" if backup_label else "the latest backup"
@@ -603,6 +614,19 @@ def _perform_restore(
             f"{what}.",
             fg="red",
         )
+        if target_name:
+            mark = _filestore_mark_for(config, target_name)
+            if mark:
+                click.secho(
+                    f"The filestore is rewound as well, from {mark}.",
+                    fg="yellow",
+                )
+            else:
+                click.secho(
+                    f"There is no filestore mark for '{target_name}': only "
+                    "the database goes back, attachments stay as they are.",
+                    fg="red",
+                )
         if not keep_previous:
             # Worth saying out loud, because it differs from what the barman
             # path did: that one staged the recovery elsewhere and kept the old
@@ -698,6 +722,11 @@ def _perform_restore(
         args += ["--type", "time", "--target", target_time]
     elif target_name:
         args += ["--type", "name", "--target", target_name]
+    if target and target_timeline:
+        # Postgres follows the latest timeline by default. A point on an older
+        # branch - the state before an earlier point-in-time jump - is only
+        # reachable when the timeline is named.
+        args += ["--target-timeline", str(int(target_timeline))]
     if target:
         # Without this postgres would stop at the target and sit there in
         # perpetual read-only recovery (recovery_target_action defaults to
@@ -713,6 +742,21 @@ def _perform_restore(
             "`odoo pgbackrest info` and the log in "
             "$HOST_RUN_DIR/pgbackrest.logs."
         )
+
+    if target_name:
+        # Odoo is still down here, and the database restore went through -
+        # the one moment the filestore can be swapped without anybody
+        # writing to it.
+        rewound = _rewind_filestore(config, target_name)
+        if _find_mark(config, target_name):
+            if rewound:
+                _remark_filestore(config, target_name)
+            for dropped in drop_marks_after(config, target_name):
+                click.secho(
+                    f"Mark '{dropped}' was set after '{target_name}' and can "
+                    "no longer be reached - removed.",
+                    fg="yellow",
+                )
 
     # pgbackrest writes recovery.signal and the restore_command into
     # postgresql.auto.conf itself, so unlike the barman path there is nothing
@@ -857,7 +901,11 @@ def _parse_target_time(raw):
     if dt > arrow.now():
         abort(f"Timestamp '{raw}' is in the future - nothing to recover to.")
     # pgbackrest hands the target to postgres' recovery_target_time, which
-    # wants an offset to be unambiguous across a DST boundary.
+    # wants an offset to be unambiguous across a DST boundary. Fractional
+    # seconds are kept: a commit time from the change timeline names one
+    # transaction, and cutting it to the full second recovers to before it.
+    if dt.microsecond:
+        return dt.format("YYYY-MM-DD HH:mm:ss.SSSSSSZZ")
     return dt.format("YYYY-MM-DD HH:mm:ssZZ")
 
 
@@ -994,6 +1042,20 @@ VERIFY_DB_TIMEOUT = 1800
 # that pgBackRest reports its own error before the docker client aborts.
 REPO_VERIFY_TIMEOUT = 4 * 3600
 
+# Parallel pgBackRest processes of the bench (verify, restore probe). Behind a
+# link with high latency the bench is bound by the number of requests in
+# flight, not by bandwidth: in December 2026 one backup set on a NAS behind a
+# VPN took 499 s with 4 processes and 164 s with 16, reading the same 440 MB.
+# Overridable globally or per area on the bench ("process_max").
+BENCH_PROCESS_MAX = 4
+
+# Role the restore probe connects as (psql -U). The official postgres image
+# creates "postgres"; a cluster initialised with POSTGRES_USER=<name> has only
+# that role, and the probe would fail with 'role "postgres" does not exist'
+# although the restore itself worked. Overridable per area on the bench
+# ("db_user" in stanzas).
+VERIFY_DB_USER = "postgres"
+
 # Ab wann ein fremdes verify_*-Volume als liegengeblieben gilt. Juenger kann es
 # die Probe sein, die gerade daneben laeuft (der Pruefstand faehrt zwei
 # gleichzeitig; Budget 4 h plus Restore-Zeitlimit).
@@ -1009,6 +1071,11 @@ VERIFY_MINIMUMS = {
     "max_prepared_xacts": "max_prepared_transactions",
     "max_locks_per_xact": "max_locks_per_transaction",
 }
+
+
+CIPHER_ENV = "PGBACKREST_REPO1_CIPHER_PASS"
+
+_DOCKER_RUN_ENV = ContextVar("docker_run_env", default=None)
 
 
 class VerifyFailed(Exception):
@@ -1174,9 +1241,54 @@ def _verify_images(config):
     )
 
 
+def _verify_cipher_env(config):
+    """The repository passphrase as the sidecar gets it, or {}.
+
+    It is deliberately not in pgbackrest.conf but only in the environment of
+    the services that need it (see _inject_passphrase in
+    pgbackrest/__after_compose.py). The restore drill starts containers of its
+    own, so it has to hand the passphrase on - otherwise pgbackrest cannot
+    read an encrypted repository.
+    """
+    services = _compose_config(config).get("services", {})
+    environment = (services.get("pgbackrest") or {}).get("environment") or {}
+    passphrase = environment.get(CIPHER_ENV)
+    if not passphrase:
+        return {}
+    # `compose config` prints a literal dollar as "$$"
+    return {CIPHER_ENV: passphrase.replace("$$", "$")}
+
+
+@contextmanager
+def _docker_run_env(env):
+    """Environment for the containers `_docker("run", ...)` starts meanwhile.
+
+    Limited to the block on purpose: the verify bench uses the same `_docker`
+    for areas with passphrases of their own, and an environment variable would
+    override what their configuration says.
+    """
+    token = _DOCKER_RUN_ENV.set(env)
+    try:
+        yield
+    finally:
+        _DOCKER_RUN_ENV.reset(token)
+
+
 def _docker(*args, timeout=1800, check=True):
+    process_env = None
+    run_env = _DOCKER_RUN_ENV.get()
+    if run_env and args[0] == "run":
+        # By name only: docker takes the value from its own environment, so it
+        # does not show up in the process list.
+        names = sum((["-e", name] for name in run_env), [])
+        args = ("run", *names, *args[1:])
+        process_env = {**os.environ, **run_env}
     out = subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=timeout
+        ["docker", *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=process_env,
     )
     if check and out.returncode != 0:
         raise VerifyFailed(
@@ -1352,13 +1464,15 @@ def _verify_minimums(postgres_image, volume, mounts):
     return werte
 
 
-def _verify_query(container, frage, db="postgres", timeout=180):
+def _verify_query(
+    container, frage, db="postgres", timeout=180, user=VERIFY_DB_USER
+):
     return _docker(
         "exec",
         container,
         "psql",
         "-U",
-        "postgres",
+        user,
         "-d",
         db,
         "-tAc",
@@ -1368,7 +1482,7 @@ def _verify_query(container, frage, db="postgres", timeout=180):
     )
 
 
-def _verify_read_user_data(container):
+def _verify_read_user_data(container, user=VERIFY_DB_USER):
     """Die eigentliche Frage - und sie geht an NUTZDATEN, nicht an den Katalog.
 
     Ein Cluster, der hochfaehrt und erst beim ersten echten Lesen auf eine
@@ -1380,6 +1494,7 @@ def _verify_read_user_data(container):
         container,
         "SELECT datname FROM pg_database WHERE datallowconn "
         "AND NOT datistemplate ORDER BY pg_database_size(oid) DESC LIMIT 1",
+        user=user,
     ).stdout.strip()
     if not db:
         raise VerifyFailed(
@@ -1394,6 +1509,7 @@ def _verify_read_user_data(container):
         "AND n.nspname NOT IN ('pg_catalog','information_schema') "
         "ORDER BY c.relpages DESC LIMIT 1",
         db=db,
+        user=user,
     ).stdout.strip()
     if not tabelle:
         raise VerifyFailed(
@@ -1401,7 +1517,9 @@ def _verify_read_user_data(container):
             "zwar lesbar, aber leer"
         )
 
-    out = _verify_query(container, f"SELECT count(*) FROM {tabelle}", db=db)
+    out = _verify_query(
+        container, f"SELECT count(*) FROM {tabelle}", db=db, user=user
+    )
     if out.returncode != 0 or not out.stdout.strip().isdigit():
         raise VerifyFailed(
             f"{db}.{tabelle} laesst sich nicht lesen: "
@@ -1410,7 +1528,9 @@ def _verify_read_user_data(container):
     return {"database": db, "table": tabelle, "rows": int(out.stdout.strip())}
 
 
-def _verify_start_and_read(postgres_image, volume, mounts, container):
+def _verify_start_and_read(
+    postgres_image, volume, mounts, container, user=VERIFY_DB_USER
+):
     parameter = []
     for schluessel, wert in sorted(
         _verify_minimums(postgres_image, volume, mounts).items()
@@ -1464,8 +1584,11 @@ def _verify_start_and_read(postgres_image, volume, mounts, container):
                 "die zurueckgespielte Datenbank ist beim Start ausgestiegen:\n"
                 + protokoll()
             )
-        if _verify_query(container, "SELECT 1").stdout.strip() == "1":
-            return _verify_read_user_data(container)
+        if (
+            _verify_query(container, "SELECT 1", user=user).stdout.strip()
+            == "1"
+        ):
+            return _verify_read_user_data(container, user=user)
         time.sleep(5)
 
     raise VerifyFailed(
@@ -1742,7 +1865,13 @@ def _probe(umgebung, stanza):
             timeout=umgebung.get("restore_timeout", VERIFY_RESTORE_TIMEOUT),
         )
         ergebnis.update(
-            _verify_start_and_read(pg_image, volume, mounts, container)
+            _verify_start_and_read(
+                pg_image,
+                volume,
+                mounts,
+                container,
+                user=umgebung.get("db_user", VERIFY_DB_USER),
+            )
         )
         ergebnis["result"] = "passed"
     except VerifyFailed as ex:
@@ -1778,6 +1907,7 @@ def run_verify(config, stanza=None):
             "bench": socket.gethostname(),
             "store": "projekt",
         }
+        cipher_env = _verify_cipher_env(config)
     except VerifyFailed as ex:
         # Auch das ist ein ERGEBNIS, kein Absturz - sonst sieht die
         # Ueberwachung "keine Probe gelaufen" statt "Probe gescheitert".
@@ -1800,7 +1930,8 @@ def run_verify(config, stanza=None):
             "seconds": 0,
             "store": "projekt",
         }
-    return _probe(umgebung, stanza)
+    with _docker_run_env(cipher_env):
+        return _probe(umgebung, stanza)
 
 
 # --------------------------------------------------------------------------- #
@@ -1849,6 +1980,46 @@ def _protocol_timeout(bench, stanza):
             f"protocol_timeout fuer {stanza} ungueltig: {wert!r} "
             f"(erwartet: ganze Sekunden > {VERIFY_DB_TIMEOUT}, "
             "pgBackRest verlangt mehr als db-timeout)"
+        )
+    return wert
+
+
+def _process_max(bench, stanza):
+    """process-max for the bench's pgbackrest.conf, checked.
+
+    pgBackRest accepts 1 to 999. An invalid value fails as a config error
+    before anything runs, not as a start error inside the container.
+    """
+    wert = bench.get("process_max", BENCH_PROCESS_MAX)
+    # bool is an int in Python - `true` would otherwise mean one process.
+    if (
+        isinstance(wert, bool)
+        or not isinstance(wert, int)
+        or not 1 <= wert <= 999
+    ):
+        raise VerifyFailed(
+            f"process_max fuer {stanza} ungueltig: {wert!r} "
+            "(erwartet: ganze Zahl von 1 bis 999)"
+        )
+    return wert
+
+
+def _db_user(bench, stanza):
+    """The role the restore probe connects as, checked.
+
+    It is passed to psql as an argument, so a value starting with "-" would be
+    read as an option; whitespace or an empty string can never be a role here.
+    """
+    wert = bench.get("db_user", VERIFY_DB_USER)
+    if (
+        not isinstance(wert, str)
+        or not wert
+        or wert.startswith("-")
+        or any(c.isspace() for c in wert)
+    ):
+        raise VerifyFailed(
+            f"db_user fuer {stanza} ungueltig: {wert!r} "
+            '(erwartet: Rollenname, z. B. "postgres")'
         )
     return wert
 
@@ -1910,7 +2081,7 @@ def bench_conf_text(bench, stanza):
     zeilen += [
         "log-level-console=info",
         "log-level-file=off",
-        "process-max=4",
+        f"process-max={_process_max(bench, stanza)}",
         f"protocol-timeout={_protocol_timeout(bench, stanza)}",
         "",
         f"[{stanza}]",
@@ -2134,6 +2305,7 @@ def run_verify_bench(bench, stanza):
         umgebung["restore_timeout"] = _seconds_setting(
             eigen, "restore_timeout", VERIFY_RESTORE_TIMEOUT, stanza
         )
+        umgebung["db_user"] = _db_user(eigen, stanza)
     except VerifyFailed as ex:
         shutil.rmtree(arbeitsordner, ignore_errors=True)
         return {
@@ -2216,20 +2388,30 @@ def _read_verify_output(text, stanza):
     return ("error" if meldungen else "ok"), meldungen, bereiche
 
 
-def _wal_gaps(bereiche):
-    """Fehlende WAL-Abschnitte: je archiveId ein Abschnitt weniger als noetig."""
-    je_kennung = {}
-    for b in bereiche:
-        je_kennung[b["archive"]] = je_kennung.get(b["archive"], 0) + 1
-    return sum(max(0, n - 1) for n in je_kennung.values())
+def _timeline(segment):
+    """The timeline of a WAL segment: the first 8 of its 24 hex digits."""
+    return segment[:8]
+
+
+def _position(segment):
+    """The position of a WAL segment, comparable across timelines."""
+    return segment[8:]
+
+
+def _wal_ranges_per_timeline(bereiche):
+    """(archiveId, timeline) -> its ranges, in the order of the WAL."""
+    je_zeitlinie = {}
+    for b in sorted(bereiche, key=lambda b: b["von"]):
+        schluessel = (b["archive"], _timeline(b["von"]))
+        je_zeitlinie.setdefault(schluessel, []).append(b)
+    return je_zeitlinie
 
 
 def _oldest_backup_starts(info):
-    """archiveId -> erstes WAL-Segment der aeltesten Sicherung darin.
+    """(archiveId, timeline) -> first WAL segment of its oldest backup.
 
-    Aus `info --output=json`. Die archiveId setzt sich aus Hauptversion und
-    db-Id zusammen ("16-1"); jede Sicherung verweist ueber database.id auf
-    ihren db-Eintrag.
+    From `info --output=json`. The archiveId is major version and db id
+    ("16-1"); every backup points to its db entry through database.id.
     """
     daten = (info or [{}])[0]
     kennungen = {
@@ -2240,31 +2422,115 @@ def _oldest_backup_starts(info):
     for backup in daten.get("backup") or []:
         kennung = kennungen.get((backup.get("database") or {}).get("id"))
         start = (backup.get("archive") or {}).get("start")
-        if kennung and start and start < starts.get(kennung, "~"):
-            starts[kennung] = start
+        if not kennung or not start:
+            continue
+        schluessel = (kennung, _timeline(start))
+        starts[schluessel] = min(start, starts.get(schluessel, start))
     return starts
 
 
-def _wal_gaps_after_backup(bereiche, starts):
-    """Luecken, ueber die eine Wiederherstellung tatsaechlich stolpert.
+def _count_wal_gaps(bereiche, starts, segment_size):
+    """Missing WAL as (all gaps, gaps a restore would hit).
 
-    Eine Luecke VOR der aeltesten Sicherung stoert niemanden - dorthin fuehrt
-    ohnehin kein Weg zurueck, und bei jeder neuen Instanz gibt es sie. Zaehlt
-    nur, wo der Abschnitt nach der Luecke hinter dem Start der aeltesten
-    Sicherung beginnt. archiveIds ohne Sicherung (Reste vor einem
-    Major-Upgrade) zaehlen nicht. WAL-Namen sind gleich lange Hex-Strings,
-    der Textvergleich ist also auch der Positionsvergleich.
+    Counted per archiveId, timeline by timeline. Timelines are compared by
+    their position only (the 16 hex digits behind the timeline; equal length,
+    so comparing the text compares the position). A gap is:
+
+    - a hole between two ranges of one timeline,
+    - a hole at the switch: the timeline begins later than right behind the
+      older ones. A timeline that begins before their end runs parallel to
+      them, so its start is no gap,
+    - a missing head: the timeline begins after the start of its own oldest
+      backup.
+
+    A restore hits a gap behind the oldest backup that leads there: one on
+    the timeline itself, or one on an older timeline from before this one
+    began. A gap before that bothers nobody, every new instance has one.
+
+    The names do not tell what a parallel timeline without a backup of its
+    own is: a promoted test copy, or the instance itself after a
+    point-in-time restore. The `.history` files do not tell either, and may
+    be missing in the archive. When in doubt it is a gap:
+
+    - a hole inside such a timeline counts like any other,
+    - its end does not hide a hole at a later switch. Only a timeline that
+      begins exactly there continues it.
+
+    With `starts` None (backups unreadable) every gap counts in both.
     """
-    je_kennung = {}
-    for b in bereiche:
-        je_kennung.setdefault(b["archive"], []).append(b["von"])
-    luecken = 0
-    for kennung, anfaenge in je_kennung.items():
-        start = starts.get(kennung)
-        if start is None:
-            continue
-        luecken += sum(1 for von in sorted(anfaenge)[1:] if von > start)
-    return luecken
+
+    def dahinter(position):
+        return _position(_next_wal_segment("0" * 8 + position, segment_size))
+
+    alle = nach_sicherung = 0
+    haupt_enden = {}
+    neben_enden = {}
+    for (kennung, zeitlinie), abschnitte in sorted(
+        _wal_ranges_per_timeline(bereiche).items()
+    ):
+        beginn = _position(abschnitte[0]["von"])
+        letztes = _position(abschnitte[-1]["bis"])
+        eigene = (starts or {}).get((kennung, zeitlinie))
+        haupt = haupt_enden.get(kennung)
+        neben = neben_enden.setdefault(kennung, [])
+        loch_am_wechsel = (
+            haupt is not None
+            and beginn > dahinter(haupt)
+            and not any(beginn in (ende, dahinter(ende)) for ende in neben)
+        )
+        if haupt is not None and beginn < haupt and not eigene:
+            neben.append(letztes)
+        else:
+            haupt_enden[kennung] = max(letztes, haupt or "")
+
+        sicherungen = [
+            _position(start)
+            for (k, z), start in (starts or {}).items()
+            if k == kennung and z < zeitlinie and _position(start) <= beginn
+        ]
+        kopf_getroffen = loch_am_wechsel and bool(sicherungen)
+        if eigene:
+            sicherungen.append(_position(eigene))
+            kopf_getroffen = kopf_getroffen or beginn > _position(eigene)
+
+        alle += len(abschnitte) - 1 + int(loch_am_wechsel or kopf_getroffen)
+        nach_sicherung += int(kopf_getroffen)
+        if sicherungen:
+            nach_sicherung += sum(
+                1
+                for b in abschnitte[1:]
+                if _position(b["von"]) > min(sicherungen)
+            )
+    return alle, alle if starts is None else nach_sicherung
+
+
+def _wal_timeline_switches(bereiche, starts):
+    """Timelines nobody expects: WAL, but no backup of their own.
+
+    Reported are timelines newer than the oldest one with a backup in the
+    same archiveId - either a side branch (something else archived into this
+    repository) or a promotion that no backup followed yet. Older timelines
+    are the past from before the oldest backup.
+    With `starts` None (backups unreadable) every timeline but the first of
+    an archiveId is reported.
+    """
+    je_zeitlinie = _wal_ranges_per_timeline(bereiche)
+    mit_sicherung = je_zeitlinie if starts is None else starts
+    aelteste = {}
+    for kennung, zeitlinie in mit_sicherung:
+        aelteste[kennung] = min(zeitlinie, aelteste.get(kennung, zeitlinie))
+    return [
+        {
+            "archive": kennung,
+            "timeline": zeitlinie,
+            "von": abschnitte[0]["von"],
+            "bis": abschnitte[-1]["bis"],
+        }
+        for (kennung, zeitlinie), abschnitte in sorted(je_zeitlinie.items())
+        if kennung in aelteste
+        and zeitlinie > aelteste[kennung]
+        and (starts is None or (kennung, zeitlinie) not in starts)
+    ]
 
 
 def _pgbr_bench_run(umgebung, *args, timeout):
@@ -2326,12 +2592,17 @@ def _backup_starts_bench(umgebung, stanza):
 REPO_VERIFY_MODES = ("full", "incremental")
 
 # PostgreSQL's default WAL segment size. Only needed to tell whether two WAL
-# segment names follow each other (incremental mode). Overridable per area
+# segment names follow each other. Overridable per area
 # ("wal_segment_size" in bytes) for clusters initialised with another size.
 WAL_SEGMENT_SIZE = 16 * 1024 * 1024
 
+# A finished WAL file: <segment>-<sha1>[.<compression>]. Anchored at the end
+# like pgBackRest's own WAL_SEGMENT_FILE_REGEXP, so leftovers such as
+# "<segment>-<sha1>.zst.pgbackrest.tmp" from an interrupted upload are ignored
+# instead of being counted as a second copy of the segment.
 _WAL_FILE_RE = re.compile(
-    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})-"
+    r"^(?P<archive>[0-9]+-[0-9]+)/[0-9A-F]{16}/(?P<segment>[0-9A-F]{24})"
+    r"-[0-9a-f]{40}(\.(gz|bz2|lz4|zst|xz))?$"
 )
 
 
@@ -2460,31 +2731,39 @@ def _save_verified(pfad, store, stanza, verified):
     os.replace(tmp, pfad)
 
 
-def _set_wal_gap_fields(ergebnis, bereiche, starts):
-    """wal_bereiche, wal_gaps and wal_gaps_after_backup for the result.
+def _set_wal_gap_fields(ergebnis, bereiche, starts, segment_size):
+    """The wal_* fields of the result: ranges, gaps and timeline switches.
 
-    `starts` is a callable, so the info call only happens when there is a
-    gap to judge.
+    `starts` is a callable, so the info call only happens when there is
+    something to judge: a gap or a second timeline.
     """
     ergebnis["wal_bereiche"] = bereiche
-    ergebnis["wal_gaps"] = _wal_gaps(bereiche)
-    if not ergebnis["wal_gaps"]:
-        ergebnis["wal_gaps_after_backup"] = 0
+    ergebnis["wal_gaps"] = 0
+    ergebnis["wal_gaps_after_backup"] = 0
+    ergebnis["wal_timeline_switches"] = []
+    # One range per archiveId: neither a gap nor a second timeline.
+    if len(bereiche) == len({b["archive"] for b in bereiche}):
         return
     try:
-        ergebnis["wal_gaps_after_backup"] = _wal_gaps_after_backup(
-            bereiche, starts()
-        )
+        sicherungen = starts()
     except Exception as ex:  # noqa: BLE001
-        # Not measured must not look like "no gap": then every gap counts.
-        ergebnis["wal_gaps_after_backup"] = ergebnis["wal_gaps"]
+        # Not measured must not look like "no gap": then every gap counts,
+        # and every further timeline is reported.
+        sicherungen = None
         ergebnis["wal_gaps_note"] = (
-            f"Sicherungen nicht lesbar, alle Luecken gezaehlt: "
-            f"{type(ex).__name__}: {ex}"
+            f"Sicherungen nicht lesbar, alle Luecken und Zeitlinien-Wechsel "
+            f"gezaehlt: {type(ex).__name__}: {ex}"
         )[:500]
+    ergebnis["wal_gaps"], ergebnis["wal_gaps_after_backup"] = _count_wal_gaps(
+        bereiche, sicherungen, segment_size
+    )
+    ergebnis["wal_timeline_switches"] = _wal_timeline_switches(
+        bereiche, sicherungen
+    )
 
 
-def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
+def _repo_verify_full(eigen, umgebung, stanza, timeout, ergebnis):
+    segment_size = _wal_segment_size(eigen, stanza)
     out = _pgbr_bench_run(
         umgebung,
         "--stanza",
@@ -2498,7 +2777,10 @@ def _repo_verify_full(umgebung, stanza, timeout, ergebnis):
     text = (out.stdout or "") + (out.stderr or "")
     urteil, meldungen, bereiche = _read_verify_output(text, stanza)
     _set_wal_gap_fields(
-        ergebnis, bereiche, lambda: _backup_starts_bench(umgebung, stanza)
+        ergebnis,
+        bereiche,
+        lambda: _backup_starts_bench(umgebung, stanza),
+        segment_size,
     )
     if urteil is None:
         ergebnis["result"] = "failed"
@@ -2591,7 +2873,7 @@ def _repo_verify_incremental(eigen, umgebung, stanza, timeout, ergebnis):
     bereiche, wal_meldungen = _wal_ranges_from_listing(listing, segment_size)
     meldungen += wal_meldungen
     _set_wal_gap_fields(
-        ergebnis, bereiche, lambda: _oldest_backup_starts(info)
+        ergebnis, bereiche, lambda: _oldest_backup_starts(info), segment_size
     )
 
     ergebnis["mode"] = "incremental"
@@ -2659,7 +2941,7 @@ def run_repo_verify_bench(bench, stanza):
                 eigen, umgebung, stanza, timeout, ergebnis
             )
         else:
-            _repo_verify_full(umgebung, stanza, timeout, ergebnis)
+            _repo_verify_full(eigen, umgebung, stanza, timeout, ergebnis)
     except subprocess.TimeoutExpired as ex:
         ergebnis["result"] = "failed"
         gestoppt = (
@@ -2686,6 +2968,29 @@ def run_repo_verify_bench(bench, stanza):
             ergebnis["cleanup_error"] = "\n".join(liegengeblieben)[-1000:]
     ergebnis["seconds"] = int(time.time() - begonnen)
     return ergebnis
+
+
+def _write_proof_file(report_to, ergebnis, infix):
+    """Write the proof file of ONE area into ``report_to``.
+
+    Called right after the area ends, not after the last one: the monitoring
+    reads these files, and a run over several areas takes hours. Written
+    later, a failed area would be reported only when all areas behind it have
+    finished.
+
+    The store is part of the NAME, not only of the content: the directory
+    collects the proofs of several stores, and whoever looks there should see
+    what is missing without opening a file.
+    """
+    ziel = Path(report_to)
+    ziel.mkdir(parents=True, exist_ok=True)
+    stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    datei = ziel / (
+        f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
+        f"-{infix}{stempel}.json"
+    )
+    datei.write_text(json.dumps(ergebnis, indent=1, sort_keys=True) + "\n")
+    click.secho(f"geschrieben: {datei}", fg="green")
 
 
 @pgbackrest.command(
@@ -2741,27 +3046,18 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
                 "auch kein Umschlag"
             )
-        ergebnisse = [run_verify_bench(bench, b) for b in bereiche]
+        # A generator, not a list: each area is reported as soon as it ends
+        # (see _write_proof_file).
+        ergebnisse = (run_verify_bench(bench, b) for b in bereiche)
     else:
         _ensure_pgbackrest(config)
         ergebnisse = [run_verify(config, stanza)]
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            # Der Bestand gehoert in den NAMEN, nicht nur in die Datei: die
-            # Ablage sammelt die Nachweise mehrerer Bestaende im selben Ordner,
-            # und wer dort hinschaut soll ohne Aufmachen sehen, was fehlt.
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2791,7 +3087,7 @@ def pgbackrest_verify(config, stanza, as_json, report_to, bench_config):
                 fg="yellow",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
@@ -2835,21 +3131,15 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
             f"{bench.get('envelope_dir') or '(kein envelope_dir)'} liegt "
             "auch kein Umschlag"
         )
-    ergebnisse = [run_repo_verify_bench(bench, b) for b in bereiche]
+    # A generator, not a list: each area is reported as soon as it ends
+    # (see _write_proof_file).
+    ergebnisse = (run_repo_verify_bench(bench, b) for b in bereiche)
 
+    gescheitert = False
     for ergebnis in ergebnisse:
+        gescheitert |= ergebnis["result"] != "passed"
         if report_to:
-            ziel = Path(report_to)
-            ziel.mkdir(parents=True, exist_ok=True)
-            stempel = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-            datei = ziel / (
-                f"{ergebnis['area']}-{ergebnis.get('store') or '-'}"
-                f"-repo-{stempel}.json"
-            )
-            datei.write_text(
-                json.dumps(ergebnis, indent=1, sort_keys=True) + "\n"
-            )
-            click.secho(f"geschrieben: {datei}", fg="green")
+            _write_proof_file(report_to, ergebnis, "repo-")
 
         if as_json:
             click.echo(json.dumps(ergebnis, indent=1, sort_keys=True))
@@ -2881,6 +3171,13 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                     ),
                     fg="yellow",
                 )
+            for w in ergebnis.get("wal_timeline_switches") or []:
+                click.secho(
+                    f"  HINWEIS: Zeitlinie {int(w['timeline'], 16)} in "
+                    f"{w['archive']} hat WAL, aber keine Sicherung - "
+                    f"{w['von']}..{w['bis']}",
+                    fg="yellow",
+                )
         else:
             click.secho(
                 f"{ergebnis['area']} ({ergebnis['store']}): Bestand BEANSTANDET"
@@ -2888,7 +3185,7 @@ def pgbackrest_repo_verify(config, stanza, as_json, report_to, bench_config):
                 fg="red",
             )
 
-    if any(e["result"] != "passed" for e in ergebnisse):
+    if gescheitert:
         sys.exit(1)
 
 
@@ -2903,24 +3200,40 @@ def guard_update_enabled(config):
     )
 
 
+# Markers the update guard sets itself. Only these are cleaned up after a good
+# update; marks set by hand (`odoo pgbackrest mark`) stay until dropped.
+UPDATE_MARK_PREFIX = "pre_update_"
+# pg_create_restore_point accepts up to 63 bytes; the name also ends up in a
+# directory name and in a shell command line, hence the narrow alphabet.
+MARK_NAME = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
+
+
+def _create_restore_point(config, marker):
+    """Set a named restore point and wait until its WAL is in the archive.
+
+    Raises on any failure.
+    """
+    from .tools import _execute_sql
+
+    conn = config.get_odoo_conn()
+    _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
+    # The marker lives in a WAL record, so the segment holding it has to be
+    # completed and archived before it can be recovered to. Unlike the
+    # barman path this needs no sleep: `check` returns once the segment has
+    # actually arrived in the repository.
+    _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
+    _pgbr(config, ["check"], interactive=False)
+
+
 def create_update_safepoint(config):
     """Create a named restore point and make sure its WAL reaches the archive.
 
     Returns the marker name, or None if that could not be arranged - in which
     case the update goes ahead without a safety net rather than being blocked.
     """
-    from .tools import _execute_sql
-
-    marker = "pre_update_" + arrow.now().format("YYYYMMDDHHmmss")
+    marker = UPDATE_MARK_PREFIX + arrow.now().format("YYYYMMDDHHmmss")
     try:
-        conn = config.get_odoo_conn()
-        _execute_sql(conn, f"SELECT pg_create_restore_point('{marker}')")
-        # The marker lives in a WAL record, so the segment holding it has to be
-        # completed and archived before it can be recovered to. Unlike the
-        # barman path this needs no sleep: `check` returns once the segment has
-        # actually arrived in the repository.
-        _execute_sql(conn.clone(dbname="postgres"), "SELECT pg_switch_wal()")
-        _pgbr(config, ["check"], interactive=False)
+        _create_restore_point(config, marker)
     except Exception as ex:  # noqa: BLE001
         click.secho(
             f"Could not create a pgbackrest safepoint ({ex}); continuing "
@@ -2929,6 +3242,110 @@ def create_update_safepoint(config):
         )
         return None
     return marker
+
+
+def create_update_filestore_mark(config, marker):
+    """Hardlink-copy the filestore next to itself, named after ``marker``.
+
+    A rollback to ``marker`` swaps this copy back in, so attachments rewind
+    together with the database. Returns the mark path, or None - then the
+    update still goes ahead, and a rollback rewinds the database only.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        mark = lib_filestore.create_mark(db_dir, marker)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not create a filestore mark ({ex}). A rollback to "
+            f"'{marker}' will rewind the DATABASE ONLY - attachments stay on "
+            "the post-update state.",
+            fg="yellow",
+        )
+        return None
+    click.secho(f"Filestore mark set: {mark}", fg="green")
+    return mark
+
+
+def discard_update_filestore_marks(config):
+    """After a good update: drop update marks and swapped-out filestores.
+
+    Marks set by hand (`odoo pgbackrest mark`) are kept: the update did not
+    make them, and somebody still means to jump back to them.
+
+    Never raises - the update has succeeded, a leftover directory must not
+    turn that into a failure (or, worse, into a rollback offer).
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None:
+        return
+    try:
+        removed = lib_filestore.discard_marks(
+            db_dir, marker_prefix=UPDATE_MARK_PREFIX
+        )
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not remove old filestore marks next to {db_dir} ({ex}); "
+            "remove them by hand to free the directory entries.",
+            fg="yellow",
+        )
+        return
+    for path in removed:
+        click.secho(f"Removed filestore mark {path}", fg="yellow")
+
+
+def _filestore_mark_for(config, target_name):
+    """Path of the filestore mark for ``target_name`` if there is one."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    if db_dir is None or not target_name:
+        return None
+    return lib_filestore.find_mark(db_dir, target_name)
+
+
+def _rewind_filestore(config, target_name):
+    """Swap the filestore mark for ``target_name`` in. Odoo must be down.
+
+    Without a mark only the database was rewound; that is said loudly, since
+    the result then has missing and orphaned attachments.
+    """
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        if db_dir is None:
+            raise RuntimeError("ODOO_FILES/DBNAME not configured")
+        failed = lib_filestore.restore_mark(db_dir, target_name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"FILESTORE NOT REWOUND: swapping in the mark for "
+            f"'{target_name}' failed ({ex}). The database is on the restore "
+            "point, the filestore is not - check the directories next to "
+            f"{db_dir} before Odoo writes new attachments.",
+            fg="red",
+        )
+        return False
+    if failed is None:
+        click.secho(
+            f"FILESTORE NOT REWOUND: there is no filestore mark for "
+            f"'{target_name}'. Only the database went back; attachments "
+            "added by the update stay as orphans and attachments it removed "
+            "are missing.",
+            fg="red",
+        )
+        return False
+    click.secho(
+        f"Filestore rewound to '{target_name}'. The replaced filestore is "
+        f"kept as {failed} until the next successful update.",
+        fg="green",
+    )
+    return True
 
 
 def offer_safepoint_rollback(ctx, config, marker, non_interactive):
@@ -2953,6 +3370,205 @@ def offer_safepoint_rollback(ctx, config, marker, non_interactive):
         return
     config.force = True
     _perform_restore(ctx, config, None, None, marker)
+
+
+# --------------------------------------------------------------------------- #
+# Marks set by hand                                                            #
+#                                                                              #
+# The same safety net as the update guard, on demand: a named restore point   #
+# plus a filestore mark, so database and attachments can later be rewound     #
+# together with `odoo -f pgbackrest restore --target-name <name>`.            #
+# --------------------------------------------------------------------------- #
+
+
+def _marks_file(config):
+    """Index of the marks set by hand, or None when the project has no run
+    dir (only the case for configs built outside a project)."""
+    run_dir = getattr(config, "HOST_RUN_DIR", None)
+    if not run_dir:
+        return None
+    return Path(run_dir) / "pgbackrest" / "marks.json"
+
+
+def read_marks(config):
+    """Marks set by hand, oldest first: [{name, created, backup_label,
+    filestore}]. An unreadable file counts as no marks."""
+    path = _marks_file(config)
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    return [m for m in data if isinstance(m, dict) and m.get("name")]
+
+
+def _write_marks(config, marks):
+    path = _marks_file(config)
+    if path is None:
+        raise click.ClickException("No project run dir - cannot store marks.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(marks, indent=2))
+    tmp.rename(path)
+
+
+def _find_mark(config, name):
+    return next((m for m in read_marks(config) if m["name"] == name), None)
+
+
+def _newest_backup_label(config):
+    """Label of the newest backup in the repository, or None.
+
+    A restore to a named point has to start from a backup taken BEFORE that
+    point - pgbackrest picks the newest backup by default and only selects
+    one by itself for time targets. So the label is recorded with the mark.
+    """
+    rows = _list_backups(config)
+    return rows[0][1] if rows else None
+
+
+def create_manual_mark(config, name):
+    """Restore point + filestore mark under ``name``, with writers stopped.
+
+    Returns the recorded mark. Aborts if the restore point cannot be set; a
+    missing filestore mark only warns (the mark then rewinds the database
+    only, and says so in ``filestore``).
+    """
+    from .lib_control_with_docker import (
+        start_update_blocking_roles,
+        stop_update_blocking_roles,
+    )
+
+    _ensure_pgbackrest(config)
+    if not MARK_NAME.match(name or ""):
+        abort(
+            f"Invalid mark name '{name}': use 1-63 letters, digits, '_' or '-'."
+        )
+    if name.startswith(UPDATE_MARK_PREFIX):
+        abort(
+            f"Names starting with '{UPDATE_MARK_PREFIX}' belong to the update "
+            "guard and are removed after the next update - choose another."
+        )
+    if _find_mark(config, name):
+        abort(f"A mark named '{name}' exists already.")
+    backup_label = _newest_backup_label(config)
+    if not backup_label:
+        abort(
+            "There is no backup in the repository yet - a restore point "
+            "cannot be recovered to without one. Run `odoo pgbackrest backup` "
+            "first."
+        )
+
+    # Same order as the update guard: writers down, then the restore point,
+    # then the filestore mark. A file Odoo wrote or deleted in between would
+    # otherwise be missing from, or orphaned in, the rewound state.
+    stop_update_blocking_roles(config)
+    try:
+        try:
+            _create_restore_point(config, name)
+        except Exception as ex:  # noqa: BLE001
+            abort(f"Could not set the restore point '{name}' ({ex}).")
+        filestore = create_update_filestore_mark(config, name) is not None
+    finally:
+        start_update_blocking_roles(config)
+
+    mark = {
+        "name": name,
+        "created": arrow.utcnow().isoformat(),
+        "backup_label": backup_label,
+        "filestore": filestore,
+    }
+    _write_marks(config, read_marks(config) + [mark])
+    return mark
+
+
+def drop_marks_after(config, name):
+    """Forget every mark set after ``name`` and remove its filestore mark.
+
+    After a restore to ``name`` postgres runs on a new timeline; restore
+    points set later on the old one can no longer be reached.
+    """
+    from . import lib_filestore
+
+    marks = read_marks(config)
+    names = [m["name"] for m in marks]
+    if name not in names:
+        return []
+    keep = marks[: names.index(name) + 1]
+    dropped = marks[len(keep) :]
+    db_dir = lib_filestore.db_filestore_dir(config)
+    for mark in dropped:
+        path = db_dir and lib_filestore.find_mark(db_dir, mark["name"])
+        if path:
+            shutil.rmtree(path, ignore_errors=True)
+    _write_marks(config, keep)
+    return [m["name"] for m in dropped]
+
+
+def _remark_filestore(config, name):
+    """Take the filestore mark for ``name`` again after it was swapped in,
+    so the same mark can be jumped back to a second time."""
+    from . import lib_filestore
+
+    db_dir = lib_filestore.db_filestore_dir(config)
+    try:
+        lib_filestore.create_mark(db_dir, name)
+    except Exception as ex:  # noqa: BLE001
+        click.secho(
+            f"Could not renew the filestore mark for '{name}' ({ex}); a "
+            "second jump back to it rewinds the DATABASE ONLY.",
+            fg="yellow",
+        )
+        return False
+    return True
+
+
+@pgbackrest.command(
+    name="mark",
+    help=(
+        "Mark the current state: a named restore point plus a hardlink mark "
+        "of the filestore. Rewind to it later with `odoo -f pgbackrest "
+        "restore --target-name NAME`. Web, cron and queue workers stop for "
+        "the few seconds this takes."
+    ),
+)
+@click.argument("name", required=False, default=None)
+@pass_config
+def pgbackrest_mark(config, name):
+    name = name or "mark_" + arrow.now().format("YYYYMMDDHHmmss")
+    mark = create_manual_mark(config, name)
+    # zCloud greps this exact line - keep its wording.
+    click.secho(f"pgBackRest mark set: {mark['name']}", fg="green")
+    if not mark["filestore"]:
+        click.secho(
+            "This mark rewinds the DATABASE ONLY - the filestore could not be "
+            "marked (see above).",
+            fg="red",
+        )
+
+
+@pgbackrest.command(
+    name="marks",
+    help="List the marks set with `odoo pgbackrest mark`, oldest first.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable.")
+@pass_config
+def pgbackrest_marks(config, as_json):
+    marks = read_marks(config)
+    if as_json:
+        click.echo(json.dumps(marks))
+        return
+    if not marks:
+        click.echo("No marks.")
+        return
+    for mark in marks:
+        scope = (
+            "database + filestore"
+            if mark.get("filestore")
+            else "database only"
+        )
+        click.echo(f"{mark['name']}  {mark.get('created', '?')}  {scope}")
 
 
 # --------------------------------------------------------------------------- #

@@ -6,7 +6,7 @@ services:
     profiles:
       - manual
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DOCKER_SOCKET}:/var/run/docker.sock
       - ${HOST_RUN_DIR}:/opt/run:ro
     environment:
       PROJECT_NAME: ${project_name}

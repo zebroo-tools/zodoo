@@ -1412,6 +1412,39 @@ def signal_warmup_done(failed=False):
         click.secho(f"Could not clear warmup gate sentinel: {e}", fg="yellow")
 
 
+def web_slot_port_args(config_file=None):
+    """odoo-bin port options for a web handover slot (see supervisor.py).
+
+    Slot a (ZODOO_WEB_PORT_OFFSET unset or 0) keeps the ports of the
+    rendered config and gets no extra options. Slot b gets http and
+    gevent/longpolling port + offset, and INTERNAL_ODOO_PORT is moved along
+    so the warmup (_touch) probes the slot's own port.
+    """
+    offset = int(os.getenv("ZODOO_WEB_PORT_OFFSET") or "0")
+    if not offset:
+        return []
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(config_file or get_config_file("config_webserver"))
+    # xmlrpc_port is the pre-Odoo-11 name of http_port, still accepted.
+    http_port = parser.getint(
+        "options",
+        "http_port",
+        fallback=parser.getint("options", "xmlrpc_port", fallback=8069),
+    )
+    # Odoo 16 renamed longpolling_port to gevent_port.
+    option = "gevent_port" if version >= 16.0 else "longpolling_port"
+    gevent_port = parser.getint(
+        "options",
+        option,
+        fallback=parser.getint("options", "longpolling_port", fallback=8072),
+    )
+    os.environ["INTERNAL_ODOO_PORT"] = str(http_port + offset)
+    return [
+        f"--http-port={http_port + offset}",
+        f"--{option.replace('_', '-')}={gevent_port + offset}",
+    ]
+
+
 def set_proxy_update_modules(enabled):
     p = Path("/var/run/proxy_exchange/odoo_update")
     if p.parent.exists():

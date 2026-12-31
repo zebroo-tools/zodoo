@@ -28,6 +28,24 @@ def _add_missing_mapping(source, target, service):
         )
 
 
+def _replace_links(service):
+    """Start order instead of container links.
+
+    Podman's docker API rejects links ("link is not supported"), which aborts
+    `odoo up`. Services on the project network reach each other by name anyway,
+    so only the start order has to be kept. An alias in a link would be lost;
+    console uses none.
+    """
+    depends_on = service.get("depends_on") or {}
+    for link in service.pop("links", None) or []:
+        depends_on.setdefault(
+            link.split(":")[0],
+            {"condition": "service_started", "required": True},
+        )
+    if depends_on:
+        service["depends_on"] = depends_on
+
+
 def after_compose(config, settings, yml, globals):
     # store also in clear text the requirements
     shutil.copy(
@@ -45,3 +63,5 @@ def after_compose(config, settings, yml, globals):
     _add_missing_mapping(path, path, console)
     path = settings.get("HOST_RUN_DIR")
     _add_missing_mapping(path, path, console)
+    if str(settings.get("DOCKER_ROOTLESS")).lower() in ("1", "true"):
+        _replace_links(console)

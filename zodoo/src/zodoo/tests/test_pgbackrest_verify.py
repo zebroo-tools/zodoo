@@ -11,6 +11,7 @@ offensichtliche:
 """
 
 import json
+import re
 from unittest import mock
 
 import pytest
@@ -1306,6 +1307,10 @@ def test_a_clean_run_has_no_verdict_line():
     assert len(bereiche) == 1
 
 
+def _count(bereiche, starts):
+    return lp._count_wal_gaps(bereiche, starts, lp.WAL_SEGMENT_SIZE)
+
+
 def test_gaps_are_counted_but_are_not_a_failure():
     """Luecken sind die eigentliche Frage - aber kein Fehlschlag.
 
@@ -1319,18 +1324,8 @@ def test_gaps_are_counted_but_are_not_a_failure():
     )
     assert urteil == "ok"
     assert len(bereiche) == 3
-    assert lp._wal_gaps(bereiche) == 2
-    assert lp._wal_gaps([]) == 0
-    # Zwei archiveIds mit je einem Abschnitt sind KEINE Luecke.
-    assert (
-        lp._wal_gaps(
-            [
-                {"archive": "17-1", "von": "a", "bis": "b"},
-                {"archive": "16-1", "von": "c", "bis": "d"},
-            ]
-        )
-        == 0
-    )
+    assert _count(bereiche, {})[0] == 2
+    assert _count([], {}) == (0, 0)
 
 
 def test_a_damaged_repository_is_a_failure_even_though_pgbackrest_exits_zero_2():
@@ -1421,8 +1416,8 @@ def _fake_docker_mit_info(monkeypatch, ausgabe, info):
 def test_oldest_backup_start_per_archive_id():
     starts = lp._oldest_backup_starts(json.loads(INFO_MIT_SICHERUNGEN))
     assert starts == {
-        "16-1": "000000010000000000000003",
-        "17-2": "000000020000000000000025",
+        ("16-1", "00000001"): "000000010000000000000003",
+        ("17-2", "00000002"): "000000020000000000000025",
     }
     assert lp._oldest_backup_starts([]) == {}
 
@@ -1430,12 +1425,27 @@ def test_oldest_backup_start_per_archive_id():
 def test_only_gaps_after_the_oldest_backup_count():
     """Eine Luecke vor der aeltesten Sicherung ist normal, danach nicht."""
     _, _, bereiche = lp._read_verify_output(OUTPUT_WITH_GAPS, "kunde-a")
-    zaehle = lp._wal_gaps_after_backup
-    assert zaehle(bereiche, {"17-1": "000000020000000000000014"}) == 2
-    assert zaehle(bereiche, {"17-1": "000000020000000000000025"}) == 1
-    assert zaehle(bereiche, {"17-1": "000000020000000000000030"}) == 0
+
+    def zaehle(bereiche, starts):
+        return _count(bereiche, starts)[1]
+
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000014"})
+        == 2
+    )
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000025"})
+        == 1
+    )
+    assert (
+        zaehle(bereiche, {("17-1", "00000002"): "000000020000000000000030"})
+        == 0
+    )
     # archiveId ohne Sicherung (Rest vor einem Upgrade): zaehlt nicht.
-    assert zaehle(bereiche, {"18-2": "000000020000000000000014"}) == 0
+    assert (
+        zaehle(bereiche, {("18-2", "00000002"): "000000020000000000000014"})
+        == 0
+    )
 
 
 def test_the_result_carries_the_gaps_after_the_oldest_backup(monkeypatch):
@@ -1478,6 +1488,258 @@ def test_no_gaps_needs_no_info_call(monkeypatch):
     e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
     assert e["wal_gaps_after_backup"] == 0
     assert "wal_gaps_note" not in e
+
+
+# The archive of a real false alarm: timeline 1 is complete and carries every
+# backup, timeline 2 is a side branch (e.g. a restored copy that archived a
+# few segments into the same repository) running parallel to it.
+SIDE_BRANCH = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000D900000010, wal stop: 00000001000000DA00000020
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000002000000D900000089, wal stop: 00000002000000D900000092
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+
+# The same, but one segment (...DA00000005) is missing on timeline 1.
+SIDE_BRANCH_AND_GAP = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000D900000010, wal stop: 00000001000000DA00000004
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000001000000DA00000006, wal stop: 00000001000000DA00000020
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 00000002000000D900000089, wal stop: 00000002000000D900000092
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+
+THE_SWITCH = [
+    {
+        "archive": "17-1",
+        "timeline": "00000002",
+        "von": "00000002000000D900000089",
+        "bis": "00000002000000D900000092",
+    }
+]
+
+
+def _info_with_starts(*starts):
+    return json.dumps(
+        [
+            {
+                "db": [{"id": 1, "version": "17"}],
+                "backup": [
+                    {"database": {"id": 1}, "archive": {"start": s}}
+                    for s in starts
+                ],
+            }
+        ]
+    )
+
+
+def test_a_side_branch_is_a_timeline_switch_and_not_a_gap(monkeypatch):
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts(
+            "00000001000000D900000010", "00000001000000DA00000015"
+        ),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["result"] == "passed"
+    assert e["wal_gaps"] == 0
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == THE_SWITCH
+    assert "wal_gaps_note" not in e
+
+
+def test_a_real_gap_beside_a_side_branch_still_counts(monkeypatch):
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH_AND_GAP,
+        _info_with_starts("00000001000000D900000010"),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+    assert e["wal_timeline_switches"] == THE_SWITCH
+
+
+def test_a_timeline_with_its_own_backup_is_expected(monkeypatch):
+    """After a promotion and a fresh backup there is nothing to report."""
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts(
+            "00000001000000D900000010", "00000002000000D900000090"
+        ),
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == []
+
+
+def _ranges(*abschnitte, archive="17-1"):
+    """ "1:03-05" -> timeline 1, segments 03 to 05."""
+    bereiche = []
+    for abschnitt in abschnitte:
+        zeitlinie, spanne = abschnitt.split(":")
+        von, bis = spanne.split("-")
+        bereiche.append(
+            {
+                "archive": archive,
+                "von": _segment(zeitlinie, von),
+                "bis": _segment(zeitlinie, bis),
+            }
+        )
+    return bereiche
+
+
+def _segment(zeitlinie, position):
+    return f"{int(zeitlinie):08X}{int(position, 16):016X}"
+
+
+def _starts(*sicherungen, archive="17-1"):
+    return {
+        (archive, f"{int(zeitlinie):08X}"): _segment(zeitlinie, position)
+        for zeitlinie, position in (s.split(":") for s in sicherungen)
+    }
+
+
+@pytest.mark.parametrize(
+    "abschnitte, sicherungen, erwartet",
+    [
+        # Clean promotion: the new timeline begins in the segment the old one
+        # ended in, or in the next one.
+        (["1:03-05", "2:05-20"], ["1:03", "2:10"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["1:03", "2:10"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["1:03"], (0, 0)),
+        (["1:03-05", "2:06-20"], ["2:10"], (0, 0)),
+        # ... also across the end of a WAL log file.
+        (["1:03-FF", "2:100000000-100000005"], ["1:03"], (0, 0)),
+        (["1:03-FF", "2:100000001-100000005"], ["1:03"], (1, 1)),
+        # WAL missing exactly at the switch.
+        (["1:03-05", "2:09-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-05", "2:09-30"], ["1:03"], (1, 1)),
+        # ... but no backup from before it: nobody restores across it.
+        (["1:03-05", "2:09-30"], ["2:20"], (1, 0)),
+        (["1:03-05", "2:09-30"], ["2:09"], (1, 0)),
+        # Hole on the new timeline before its own first backup: the way from
+        # the backup on timeline 1 leads through it.
+        (["1:03-05", "2:06-08", "2:11-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-05", "2:06-08", "2:11-30"], ["1:03"], (1, 1)),
+        (["1:03-05", "2:06-08", "2:11-30"], ["2:20"], (1, 0)),
+        # Not if the older backup began after the new timeline branched off.
+        (["1:03-30", "2:06-08", "2:11-30"], ["1:10", "2:20"], (1, 0)),
+        # The WAL begins after the start of the backup it belongs to. Counted
+        # once, even if it is a hole at the switch as well.
+        (["1:03-05", "2:23-30"], ["2:20"], (1, 1)),
+        (["1:03-05", "2:23-30"], ["1:03", "2:20"], (1, 1)),
+        (["1:03-30", "2:23-30"], ["1:03", "2:20"], (1, 1)),
+        # A gap right before the oldest backup is none a restore hits.
+        (["1:03-05", "1:09-30"], ["1:09"], (1, 0)),
+        (["1:03-05", "1:09-30"], ["1:08"], (1, 1)),
+        # A timeline parallel to timeline 1 is no gap, but a hole in it is:
+        # after a point-in-time restore it is the line in use.
+        (["1:03-30", "2:10-12"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:03"], (1, 1)),
+        # ... unless every backup began after it branched off.
+        (["1:03-30", "2:10-12", "2:15-20"], ["1:11"], (1, 0)),
+        # Its end does not hide the WAL missing at a later promotion of
+        # timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:55-60"], ["1:03"], (1, 1)),
+        (["1:03-30", "2:10-50", "3:31-40"], ["1:03"], (0, 0)),
+        # ... but a timeline beginning right at its end continues it, and
+        # the next one continues that.
+        (["1:03-30", "2:10-50", "3:50-60"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:61-70"], ["1:03"], (0, 0)),
+        (["1:03-30", "2:10-50", "3:51-60", "4:63-70"], ["1:03"], (1, 1)),
+        # With a backup of its own it is a line in use like timeline 1.
+        (["1:03-30", "2:10-50", "3:35-40"], ["1:03", "2:12"], (0, 0)),
+        # Three timelines: the highest older position decides.
+        (["1:03-05", "2:06-10", "3:11-20"], ["1:03"], (0, 0)),
+        (["1:03-05", "2:06-10", "3:13-20"], ["1:03"], (1, 1)),
+        # Backups unreadable: every gap counts.
+        (["1:03-05", "2:09-10", "2:13-20"], None, (2, 2)),
+    ],
+)
+def test_gaps_around_a_timeline_switch(abschnitte, sicherungen, erwartet):
+    starts = None if sicherungen is None else _starts(*sicherungen)
+    assert _count(_ranges(*abschnitte), starts) == erwartet
+
+
+def test_archive_ids_are_never_compared_with_each_other():
+    """After a major upgrade the timeline starts again at 1."""
+    bereiche = _ranges("1:03-05", archive="16-1") + _ranges(
+        "1:09-20", "2:30-35", archive="17-2"
+    )
+    # Only the hole between timeline 1 and 2 of 17-2.
+    assert _count(bereiche, _starts("1:03", archive="16-1")) == (1, 0)
+    assert _count(bereiche, _starts("1:09", archive="17-2")) == (1, 1)
+    assert _count(bereiche[:2], _starts("1:03", archive="16-1")) == (0, 0)
+
+
+def test_the_switch_uses_the_segment_size_of_the_area(monkeypatch):
+    """With 64 MiB segments ...3F is the last one of a WAL log file."""
+    ausgabe = """\
+2026-12-20 05:31:03.383 P00   INFO: verify command begin 2.59.1
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 000000010000000100000010, wal stop: 00000001000000010000003F
+2026-12-20 05:31:03.383 P00 DETAIL: archiveId: 17-1, wal start: 000000020000000200000000, wal stop: 000000020000000200000005
+2026-12-20 05:31:03.383 P00   INFO: verify command end: completed successfully (999ms)
+"""
+    info = _info_with_starts("000000010000000100000010")
+    _fake_docker_mit_info(monkeypatch, ausgabe, info)
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert (e["wal_gaps"], e["wal_gaps_after_backup"]) == (1, 1)
+    e = lp.run_repo_verify_bench(
+        dict(BENCH_S3, wal_segment_size=64 * 1024 * 1024), "kunde-a"
+    )
+    assert (e["wal_gaps"], e["wal_gaps_after_backup"]) == (0, 0)
+
+
+def test_an_older_timeline_without_a_backup_is_the_past():
+    """Leftovers from before the oldest backup are no unexpected switch."""
+    bereiche = [
+        {"archive": "17-1", "von": von, "bis": von}
+        for von in ("000000010000000000000003", "000000020000000000000004")
+    ]
+    starts = {("17-1", "00000002"): "000000020000000000000004"}
+    assert lp._wal_timeline_switches(bereiche, starts) == []
+    # An archiveId without any backup (before a major upgrade) neither.
+    assert lp._wal_timeline_switches(bereiche, {}) == []
+
+
+def test_unreadable_backups_report_every_timeline_switch(monkeypatch):
+    """Not judged must not look like 'no switch'."""
+    _fake_docker_mit_info(
+        monkeypatch, SIDE_BRANCH_AND_GAP, RuntimeError("kein Repo")
+    )
+    e = lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
+    assert e["wal_gaps_after_backup"] == 1
+    assert e["wal_timeline_switches"] == THE_SWITCH
+    assert "kein Repo" in e["wal_gaps_note"]
+
+
+def test_the_console_names_a_side_branch_without_calling_it_a_gap(
+    monkeypatch, tmp_path
+):
+    from click.testing import CliRunner
+
+    _fake_docker_mit_info(
+        monkeypatch,
+        SIDE_BRANCH,
+        _info_with_starts("00000001000000D900000010"),
+    )
+    config = tmp_path / "bench.json"
+    config.write_text(json.dumps(BENCH_S3))
+    result = CliRunner().invoke(
+        lp.pgbackrest_repo_verify,
+        ["--bench-config", str(config), "--stanza", "kunde-a"],
+        obj=FakeConfig(),
+    )
+    assert result.exit_code == 0, result.output
+    assert "Luecke" not in result.output
+    assert "Zeitlinie" in result.output
+    assert "00000002000000D900000089..00000002000000D900000092" in (
+        result.output
+    )
 
 
 def test_a_damaged_repository_still_fails(monkeypatch):
@@ -1560,7 +1822,7 @@ def _probe_ohne_docker(monkeypatch, stop):
     monkeypatch.setattr(
         lp,
         "_verify_start_and_read",
-        lambda *a: {"database": "db", "table": "t", "rows": 1},
+        lambda *a, **kw: {"database": "db", "table": "t", "rows": 1},
     )
     monkeypatch.setattr(lp, "_verify_cleanup", lambda *a: None)
     return zurueckgespielt
@@ -1690,7 +1952,7 @@ def _probe_bis_zum_restore(monkeypatch, docker):
     monkeypatch.setattr(
         lp,
         "_verify_start_and_read",
-        lambda *a: {"database": "db", "table": "t", "rows": 1},
+        lambda *a, **kw: {"database": "db", "table": "t", "rows": 1},
     )
 
 
@@ -1751,6 +2013,48 @@ def test_a_failed_volume_removal_is_reported_not_swallowed(monkeypatch):
     assert "verify_kunde_" in erg["cleanup_error"]
 
 
+def test_the_user_data_queries_use_the_given_role(monkeypatch):
+    """A cluster created with POSTGRES_USER=<name> has no role "postgres"."""
+    rollen = []
+    antworten = ["meinedb", "public.t", "3"]
+
+    def query(*a, **kw):
+        rollen.append(kw.get("user"))
+        return mock.Mock(stdout=antworten.pop(0), returncode=0)
+
+    monkeypatch.setattr(lp, "_verify_query", query)
+    lp._verify_read_user_data("c", user="forgejo")
+    assert rollen == ["forgejo"] * 3
+
+
+def test_psql_connects_as_postgres_unless_told_otherwise(monkeypatch):
+    aufrufe = []
+    monkeypatch.setattr(
+        lp, "_docker", lambda *a, **kw: aufrufe.append(a) or mock.Mock()
+    )
+    lp._verify_query("c", "SELECT 1")
+    lp._verify_query("c", "SELECT 1", user="forgejo")
+    assert aufrufe[0][aufrufe[0].index("-U") + 1] == "postgres"
+    assert aufrufe[1][aufrufe[1].index("-U") + 1] == "forgejo"
+
+
+def test_the_probe_hands_the_role_to_the_start(monkeypatch):
+    rollen = []
+    _probe_bis_zum_restore(
+        monkeypatch, lambda *a, **kw: mock.Mock(returncode=0, stdout="")
+    )
+    monkeypatch.setattr(
+        lp,
+        "_verify_start_and_read",
+        lambda *a, **kw: rollen.append(kw.get("user"))
+        or {"database": "db", "table": "t", "rows": 1},
+    )
+    monkeypatch.setattr(lp, "_verify_cleanup", lambda *a: None)
+    lp._probe(dict(UMGEBUNG), "kunde")
+    lp._probe(dict(UMGEBUNG, db_user="forgejo"), "kunde")
+    assert rollen == [lp.VERIFY_DB_USER, "forgejo"]
+
+
 def test_a_clean_cleanup_leaves_no_note(monkeypatch):
     _probe_bis_zum_restore(monkeypatch, FakeDocker())
     erg = lp._probe(dict(UMGEBUNG), "kunde")
@@ -1798,6 +2102,44 @@ def test_the_restore_timeout_can_be_set_per_area(monkeypatch, tmp_path):
 
     assert gerufen[0]["restore_timeout"] == lp.VERIFY_RESTORE_TIMEOUT
     assert gerufen[1]["restore_timeout"] == 3 * STUNDE
+
+
+def test_the_db_user_can_be_set_per_area(monkeypatch, tmp_path):
+    """Existing configs keep "postgres"; one area may name its own role."""
+    gerufen = []
+    monkeypatch.setattr(
+        lp, "_probe", lambda umgebung, stanza: gerufen.append(umgebung) or {}
+    )
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    bench = dict(
+        BENCH, cert_dir=str(cert), stanzas={"git": {"db_user": "forgejo"}}
+    )
+
+    lp.run_verify_bench(bench, "kunde-a")
+    lp.run_verify_bench(bench, "git")
+
+    assert gerufen[0]["db_user"] == "postgres"
+    assert gerufen[1]["db_user"] == "forgejo"
+
+
+@pytest.mark.parametrize("wert", ["", " ", "-c x", "a b", 5, None, True])
+def test_an_invalid_db_user_is_a_config_error(monkeypatch, tmp_path, wert):
+    gerufen = []
+    monkeypatch.setattr(lp, "_probe", lambda u, s: gerufen.append(u) or {})
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    bench = dict(BENCH, cert_dir=str(cert), stanzas={"git": {"db_user": wert}})
+    erg = lp.run_verify_bench(bench, "git")
+    assert gerufen == []
+    assert erg["result"] == "failed"
+    assert "db_user" in erg["error"]
 
 
 def _aufraeumen(docker):
@@ -1994,6 +2336,59 @@ def test_the_protocol_timeout_can_be_set_per_area(monkeypatch, tmp_path):
     assert len(confs) == 2
     assert f"protocol-timeout={lp.VERIFY_PROTOCOL_TIMEOUT}" in confs[0]
     assert f"protocol-timeout={5 * STUNDE}" in confs[1]
+
+
+def _confs_of_runs(monkeypatch, tmp_path, bench, *stanzas):
+    """Run repo-verify for each area and return the pgbackrest.conf texts."""
+    monkeypatch.setattr(lp.os, "chown", lambda *a, **kw: None)
+    cert = tmp_path / "cert"
+    cert.mkdir()
+    for f in ("ca.crt", "client.crt", "client.key"):
+        (cert / f).write_text("x")
+    confs = []
+
+    def docker(*args, **kw):
+        for i, a in enumerate(args):
+            if a == "-v" and args[i + 1].split(":")[1] == "/etc/pgbackrest":
+                ordner = args[i + 1].split(":")[0]
+                with open(f"{ordner}/pgbackrest.conf") as fh:
+                    confs.append(fh.read())
+        return mock.Mock(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(lp, "_docker", docker)
+    bench = dict(bench, cert_dir=str(cert))
+    ergebnisse = [lp.run_repo_verify_bench(bench, s) for s in stanzas]
+    return confs, ergebnisse
+
+
+def test_process_max_defaults_to_four():
+    text = lp.bench_conf_text(BENCH, "kunde-a")
+    assert f"process-max={lp.BENCH_PROCESS_MAX}" in text
+    assert lp.BENCH_PROCESS_MAX == 4
+
+
+def test_process_max_can_be_set_globally_and_per_area(monkeypatch, tmp_path):
+    """Behind a slow link more parallel requests make verify faster."""
+    bench = dict(
+        BENCH,
+        process_max=8,
+        stanzas={"gross": {"process_max": 16}},
+    )
+    confs, _ = _confs_of_runs(monkeypatch, tmp_path, bench, "kunde-a", "gross")
+    assert len(confs) == 2
+    assert "process-max=8" in confs[0]
+    assert "process-max=16" in confs[1]
+    assert "process-max=4" not in "".join(confs)
+
+
+@pytest.mark.parametrize("wert", ["16", 0, 1000, -1, True, None, 1.5])
+def test_an_invalid_process_max_is_a_config_error(monkeypatch, tmp_path, wert):
+    """Fails before docker runs, not as a start error of pgBackRest."""
+    bench = dict(BENCH, stanzas={"gross": {"process_max": wert}})
+    confs, (erg,) = _confs_of_runs(monkeypatch, tmp_path, bench, "gross")
+    assert confs == []
+    assert erg["result"] == "failed"
+    assert "process_max" in erg["error"]
 
 
 @pytest.mark.parametrize("wert", ["7200", 1800, 600, 0, True, None, 1.5])
@@ -2300,6 +2695,57 @@ def test_nothing_new_still_checks_the_wal_chain(monkeypatch, tmp_path):
     assert e["wal_gaps_after_backup"] == 1
 
 
+def test_the_incremental_mode_keeps_a_side_branch_apart(monkeypatch, tmp_path):
+    """Same judgement as the full mode, from the archive listing."""
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000010000000000000005",
+        "000000020000000000000004",
+        "000000020000000000000005",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["result"] == "passed", e
+    assert e["wal_gaps"] == 0
+    assert e["wal_gaps_after_backup"] == 0
+    assert e["wal_timeline_switches"] == [
+        {
+            "archive": "17-1",
+            "timeline": "00000002",
+            "von": "000000020000000000000004",
+            "bis": "000000020000000000000005",
+        }
+    ]
+
+
+def test_the_incremental_mode_sees_a_gap_at_the_switch(monkeypatch, tmp_path):
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000004",
+        "000000020000000000000007",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+
+
+def test_the_incremental_mode_counts_a_gap_beside_a_side_branch(
+    monkeypatch, tmp_path
+):
+    listing = _listing(
+        "000000010000000000000003",
+        "000000010000000000000005",
+        "000000020000000000000004",
+    )
+    bench, _ = _incremental(monkeypatch, tmp_path, listing=listing)
+    e = lp.run_repo_verify_bench(bench, "kunde-a")
+    assert e["wal_gaps"] == 1
+    assert e["wal_gaps_after_backup"] == 1
+    assert len(e["wal_timeline_switches"]) == 1
+
+
 def test_a_failed_set_is_not_remembered(monkeypatch, tmp_path):
     bench, _ = _incremental(
         monkeypatch, tmp_path, per_set={SETS[0]: AUSGABE_KAPUTT}
@@ -2449,6 +2895,25 @@ def test_a_duplicate_segment_is_a_defect_and_a_gap():
     )
     assert len(bereiche) == 2
     assert "doppeltes WAL-Segment 000000010000000000000004" in meldungen[0]
+
+
+def test_an_interrupted_upload_leftover_is_not_a_duplicate():
+    """A `.pgbackrest.tmp` beside the real file is ignored, like pgBackRest.
+
+    An upload that breaks off leaves the temp object behind; on a store with
+    object lock it cannot be removed, so it stays next to the finished file.
+    """
+    liste = json.loads(CHAIN)
+    liste[
+        "17-1/0000000100000000/000000010000000000000004-"
+        + "a" * 40
+        + ".gz.pgbackrest.tmp"
+    ] = {"type": "file"}
+    bereiche, meldungen = lp._wal_ranges_from_listing(
+        liste, lp.WAL_SEGMENT_SIZE
+    )
+    assert meldungen == []
+    assert len(bereiche) == 1
 
 
 def test_a_duplicate_segment_fails_the_run(monkeypatch, tmp_path):
@@ -2601,3 +3066,150 @@ def test_each_run_gets_its_own_container_names(monkeypatch):
     lp.run_repo_verify_bench(dict(BENCH_S3), "kunde-a")
     erster, zweiter = _run_names(aufrufe)
     assert erster != zweiter
+
+
+# --------------------------------------------------------------------------- #
+# Proof file per area, written as soon as the area ends                        #
+# --------------------------------------------------------------------------- #
+#
+# Without --stanza both bench commands check the areas one after the other. The
+# monitoring reads the proof files; if they appear only after the last area, a
+# failed area is reported hours late.
+
+
+def _two_area_run(tmp_path, monkeypatch, runner_name, command, suffix):
+    from click.testing import CliRunner
+
+    ziel = tmp_path / "ergebnisse"
+    beim_start = {}
+
+    def lauf(bench, stanza):
+        beim_start[stanza] = sorted(p.name for p in ziel.glob("*.json"))
+        return {
+            "area": stanza,
+            "store": "erstbestand",
+            "result": "failed" if stanza == "a-kaputt" else "passed",
+            "error": "Zeitlimit 10s erreicht",
+            "backup": "b",
+            "rows": 1,
+            "table": "t",
+            "seconds": 1,
+        }
+
+    monkeypatch.setattr(lp, runner_name, lauf)
+    conf = tmp_path / "bench.json"
+    conf.write_text(json.dumps({"stanzas": {"a-kaputt": {}, "b-heil": {}}}))
+    result = CliRunner().invoke(
+        command,
+        ["--bench-config", str(conf), "--report-to", str(ziel)],
+        obj=FakeConfig(),
+    )
+    return result, ziel, beim_start, suffix
+
+
+@pytest.mark.parametrize(
+    "runner_name, command_name, suffix",
+    [
+        ("run_repo_verify_bench", "pgbackrest_repo_verify", "-repo-"),
+        ("run_verify_bench", "pgbackrest_verify", "-"),
+    ],
+)
+def test_the_proof_file_is_written_before_the_next_area_starts(
+    tmp_path, monkeypatch, runner_name, command_name, suffix
+):
+    result, ziel, beim_start, suffix = _two_area_run(
+        tmp_path, monkeypatch, runner_name, getattr(lp, command_name), suffix
+    )
+
+    # The failed first area is on disk before the second area begins.
+    assert beim_start["a-kaputt"] == []
+    assert len(beim_start["b-heil"]) == 1, beim_start
+    assert beim_start["b-heil"][0].startswith("a-kaputt-erstbestand" + suffix)
+
+    # File name, content and exit code stay as before.
+    namen = sorted(p.name for p in ziel.glob("*.json"))
+    assert len(namen) == 2, namen
+    assert all(
+        re.fullmatch(
+            rf"(a-kaputt|b-heil)-erstbestand{re.escape(suffix)}"
+            r"\d{8}T\d{6}Z\.json",
+            n,
+        )
+        for n in namen
+    ), namen
+    inhalt = json.loads((ziel / namen[0]).read_text())
+    assert inhalt["area"] == "a-kaputt"
+    assert inhalt["result"] == "failed"
+    assert result.exit_code == 1, result.output
+    # The console line of the first area comes before that of the second.
+    assert result.output.index("a-kaputt") < result.output.index("b-heil")
+
+
+# --------------------------------------------------------------------------- #
+# Encrypted repository: the containers of the drill need the passphrase        #
+# --------------------------------------------------------------------------- #
+
+CIPHER = "PGBACKREST_REPO1_CIPHER_PASS"
+
+
+def _verify_with_passphrase(monkeypatch, value):
+    """Run `run_verify` with a probe of two docker calls; return those calls."""
+    compose = json.loads(json.dumps(COMPOSE))
+    if value is not None:
+        compose["services"]["pgbackrest"]["environment"] = {CIPHER: value}
+    monkeypatch.delenv(CIPHER, raising=False)
+    monkeypatch.setattr(lp, "_compose_config", lambda config: compose)
+    monkeypatch.setattr(lp, "_verify_repo_is_local", lambda config: True)
+    monkeypatch.setattr(lp, "_repo_volume_from_container", lambda config: None)
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw.get("env")))
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(lp.subprocess, "run", fake_run)
+
+    def probe(environment, stanza):
+        lp._docker("volume", "create", "scratch")
+        lp._docker("run", "--rm", "image", "pgbackrest", "info")
+        return {"result": "passed"}
+
+    monkeypatch.setattr(lp, "_probe", probe)
+    assert lp.run_verify(FakeConfig(), "main")["result"] == "passed"
+    return calls
+
+
+def test_the_passphrase_is_handed_on_by_name_only(monkeypatch):
+    """The process list of the host must not show the passphrase."""
+    (volume, volume_env), (run, run_env) = _verify_with_passphrase(
+        monkeypatch, "geheim"
+    )
+    assert run[:4] == ["docker", "run", "-e", CIPHER]
+    assert run_env[CIPHER] == "geheim"
+    assert "PATH" in run_env, "docker still needs its normal environment"
+    assert not any("geheim" in arg for arg in run + volume)
+    assert volume == ["docker", "volume", "create", "scratch"]
+    assert volume_env is None
+
+
+def test_a_dollar_in_the_passphrase_is_unescaped(monkeypatch):
+    """`docker compose config` prints a literal dollar as "$$"."""
+    calls = _verify_with_passphrase(monkeypatch, "a$$b")
+    assert calls[1][1][CIPHER] == "a$b"
+
+
+def test_an_unencrypted_repository_changes_nothing(monkeypatch):
+    calls = _verify_with_passphrase(monkeypatch, None)
+    assert calls[1] == (
+        ["docker", "run", "--rm", "image", "pgbackrest", "info"],
+        None,
+    )
+
+
+def test_the_passphrase_does_not_outlive_the_verify(monkeypatch):
+    """The bench checks foreign areas with passphrases of their own. A value
+    left behind would override what their configuration says."""
+    calls = _verify_with_passphrase(monkeypatch, "geheim")
+    assert CIPHER not in lp.os.environ
+    lp._docker("run", "--rm", "image")
+    assert calls[-1] == (["docker", "run", "--rm", "image"], None)

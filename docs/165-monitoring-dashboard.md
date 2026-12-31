@@ -110,6 +110,41 @@ up -d proxy`). Until then the proxy keeps the previous password gate, so an
 `odoo setup upgrade` alone breaks nothing. Cookies of the previous gate are no
 longer accepted; everybody signs in once more.
 
+## Metrics for incoming mail
+
+The `odoo_metrics_exporter` reports whether Odoo still fetches mail. No panel
+shows these values; they are meant for alerting, on the instance's Prometheus
+or on the central store behind `DASHBOARD_REMOTE_WRITE_*`.
+
+| Metric                                                           | Meaning                                                                    |
+| ---------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `odoo_fetchmail_enabled`                                         | 1 if the incoming mail server is active and confirmed, otherwise 0         |
+| `odoo_fetchmail_last_run_timestamp_seconds`                      | Last fetch attempt, successful or not. Gets old when the cron stands still |
+| `odoo_fetchmail_error_timestamp_seconds`                         | Since when fetching fails; 0 if the last run was fine                      |
+| `odoo_mail_message_last_timestamp_seconds{message_type="email"}` | When Odoo stored the newest incoming mail                                  |
+
+The `odoo_fetchmail_*` series carry the labels `server_id` (record id of the
+incoming mail server) and `server_type`. Mailbox names and error texts are not
+exported. Servers of type "local" are left out because Odoo does not poll them.
+Odoo versions without the field `error_date` do not report the error time.
+
+Examples:
+
+```promql
+# a mailbox is switched off
+odoo_fetchmail_enabled == 0
+# no fetch attempt for 30 minutes
+time() - odoo_fetchmail_last_run_timestamp_seconds > 1800
+# fetching has been failing for 30 minutes
+(odoo_fetchmail_error_timestamp_seconds > 0) < time() - 1800
+# no incoming mail for two days
+time() - odoo_mail_message_last_timestamp_seconds{message_type="email"} > 172800
+```
+
+After updating zodoo, only the exporter has to be replaced; Odoo keeps running:
+`odoo reload && odoo build odoo_metrics_exporter && odoo up -d
+odoo_metrics_exporter`.
+
 ## The link bar
 
 At the top of both dashboards sits a link bar: **Overview | Logs | Abmelden**. It points
