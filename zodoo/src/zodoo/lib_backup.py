@@ -80,6 +80,41 @@ def used_space_files(ctx, config):
     print(size)
 
 
+def _dump_files_info(dumps_path, now=None):
+    """Return the files in dumps_path as raw values, newest first.
+
+    Unlike _get_dump_files the values are not humanized, so a caller (for
+    example the hosting shop) can rely on them. Only regular files are
+    listed; folders such as the filestore copy of "backup files" are skipped.
+    Symlinks are skipped too: the shop streams the listed path, and a link
+    could point to any file outside the dumps folder.
+
+    It deliberately does not share code with _get_dump_files: that one also
+    lists folders, sorts by ctime and feeds the restore selection, so a
+    common base would change the restore behaviour.
+    """
+    dumps_path = Path(dumps_path)
+    if not dumps_path.is_dir():
+        return []
+    now = now if now is not None else datetime.now().timestamp()
+    result = []
+    for file in dumps_path.iterdir():
+        if file.is_symlink() or not file.is_file():
+            continue
+        stat = file.stat()
+        result.append(
+            {
+                "name": file.name,
+                "path": str(file.absolute()),
+                "size": stat.st_size,
+                "mtime": arrow.get(stat.st_mtime).isoformat(),
+                "age_seconds": max(0, int(now - stat.st_mtime)),
+            }
+        )
+    result.sort(key=lambda x: (x["age_seconds"], x["name"]))
+    return result
+
+
 @backup.command(
     name="show-dumps", help="List dump files in DUMPS_PATH with size and age."
 )
@@ -90,8 +125,20 @@ def used_space_files(ctx, config):
     show_default=True,
     help="Number of dumps to show (0 for all).",
 )
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    help="Machine-readable output: name, path, size in bytes and age per file.",
+)
 @pass_config
-def show_dumps(config, limit):
+def show_dumps(config, limit, as_json):
+    if as_json:
+        rows = _dump_files_info(Path(config.dumps_path))
+        if limit > 0:
+            rows = rows[:limit]
+        click.echo(json.dumps(rows))
+        return
     rows = _get_dump_files(Path(config.dumps_path))
     if limit > 0:
         rows = rows[:limit]
